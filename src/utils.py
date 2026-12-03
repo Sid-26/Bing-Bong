@@ -3,6 +3,19 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import hashlib
 
 
+TRACKING_PARAMS = {
+    "utm_source",
+    "utm_medium",
+    "utm_campaign",
+    "utm_term",
+    "utm_content",
+    "gh_src",
+    "lever-source",
+    "lever-origin",
+    "source",
+    "ref",
+}
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
