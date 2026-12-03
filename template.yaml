@@ -1,0 +1,205 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Serverless Job Scraper
+
+Globals:
+  Function:
+    PackageType: Image
+    Architectures:
+      - arm64
+    MemorySize: 256
+    Environment:
+      Variables:
+        JOBS_TABLE_NAME: !Ref JobsTable
+        PROFILES_TABLE_NAME: !Ref ProfilesTable
+        SCRAPE_QUEUE_URL: !Ref ScrapeJobsQueue
+        DISCORD_QUEUE_URL: !Ref DiscordNotifyQueue
+
+Resources:
+  JobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 5
+        WriteCapacityUnits: 5
+      AttributeDefinitions:
+        - AttributeName: url_hash
+          AttributeType: S
+        - AttributeName: company
+          AttributeType: S
+        - AttributeName: last_seen_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: url_hash
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: company-active-index
+          KeySchema:
+            - AttributeName: company
+              KeyType: HASH
+            - AttributeName: last_seen_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: 5
+            WriteCapacityUnits: 5
+
+  ProfilesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 2
+        WriteCapacityUnits: 2
+      AttributeDefinitions:
+        - AttributeName: profile_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: profile_id
+          KeyType: HASH
+
+  ScrapeJobsDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  ScrapeJobsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 240
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ScrapeJobsDLQ.Arn
+        maxReceiveCount: 3
+
+  DiscordNotifyDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  DiscordNotifyQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 90
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DiscordNotifyDLQ.Arn
+        maxReceiveCount: 5
+
+  DiscoverFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+    Properties:
+      Timeout: 90
+      ImageConfig:
+        Command: ["handlers.discover_handler"]
+      Environment:
+        Variables:
+          SQS_MAX_DELAY_SECONDS: "300"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProfilesTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt ScrapeJobsQueue.QueueName
+
+  ExtractFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+    Properties:
+      Timeout: 40
+      ImageConfig:
+        Command: ["handlers.extract_handler"]
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt DiscordNotifyQueue.QueueName
+      Events:
+        ScrapeQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ScrapeJobsQueue.Arn
+            BatchSize: 2
+            ScalingConfig:
+              MaximumConcurrency: 2
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  NotifyFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+    Properties:
+      Timeout: 20
+      ImageConfig:
+        Command: ["handlers.notify_handler"]
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
+        - DynamoDBReadPolicy:
+            TableName: !Ref ProfilesTable
+      Events:
+        DiscordQueueEvent:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt DiscordNotifyQueue.Arn
+            BatchSize: 10
+            MaximumBatchingWindowInSeconds: 30
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  DiscoverLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${DiscoverFunction}"
+      RetentionInDays: 14
+
+  ExtractLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ExtractFunction}"
+      RetentionInDays: 14
+
+  NotifyLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${NotifyFunction}"
+      RetentionInDays: 14
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeDiscoverLambda
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt DiscoverFunction.Arn
+
+  BoardScanSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      ScheduleExpression: rate(1 hour)
+      FlexibleTimeWindow:
+        Mode: FLEXIBLE
+        MaximumWindowInMinutes: 15
+      Target:
+        Arn: !GetAtt DiscoverFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: "{}"
