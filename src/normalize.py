@@ -1,82 +1,185 @@
-import re
-from typing import Any
-from playwright.sync_api import sync_playwright
-from extract import extract_job
+from __future__ import annotations
 
-# Assume extract_job(url) from the two-path extractor is imported here
+from urllib.parse import urljoin, urlparse
+
+from bs4 import BeautifulSoup
+
+from http_client import StealthClient, jitter_sleep
 
 
-def collect_matching_job_urls(
+def fetch_board_listings(
     board_url: str,
-    title_keywords: list[str],
-    exclude_keywords: list[str] | None = None,
-    timeout_ms: int = 15000,
-) -> list[str]:
-    """Filter relevant job links directly on the listings page before opening them."""
-    include_re = re.compile("|".join(map(re.escape, title_keywords)), re.IGNORECASE)
-    exclude_re = (
-        re.compile("|".join(map(re.escape, exclude_keywords)), re.IGNORECASE)
-        if exclude_keywords
-        else None
-    )
+    max_pages: int = 5,
+    proxy_url: str | None = None,
+) -> list[dict[str, str | None]]:
+    """Fetch raw job listings (url, title, location, workplace_type) once per board."""
+    parsed = urlparse(board_url)
+    host = parsed.netloc.lower()
+    parts = [p for p in parsed.path.split("/") if p]
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=LAMBDA_CHROMIUM_ARGS)
-        page = browser.new_page()
-        page.goto(board_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        page.wait_for_timeout(3000)  # Let SPA job list render
+    with StealthClient(proxy_url=proxy_url) as client:
+        # 1. Greenhouse
+        if "greenhouse.io" in host and parts:
+            resp = client.request_with_backoff(
+                "GET", f"https://boards-api.greenhouse.io/v1/boards/{parts[0]}/jobs"
+            )
+            if resp.status_code == 200:
+                return [
+                    {
+                        "url": j["absolute_url"],
+                        "title": j.get("title"),
+                        "location": (j.get("location") or {}).get("name"),
+                        "workplace_type": None,
+                    }
+                    for j in resp.json().get("jobs", [])
+                    if j.get("absolute_url")
+                ]
 
-        # Extract all anchor hrefs + visible text in one browser round-trip
-        links: list[dict[str, str]] = page.evaluate(
-            """() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
-                href: a.href,
-                text: (a.innerText || a.getAttribute('aria-label') || '').trim()
-            }))"""
-        )
-        browser.close()
+        # 2. Lever (US & EU)
+        if host in {"jobs.lever.co", "jobs.eu.lever.co"} and parts:
+            api_host = "api.eu.lever.co" if ".eu." in host else "api.lever.co"
+            resp = client.request_with_backoff(
+                "GET", f"https://{api_host}/v0/postings/{parts[0]}?mode=json"
+            )
+            if resp.status_code == 200:
+                return [
+                    {
+                        "url": j["hostedUrl"],
+                        "title": j.get("text"),
+                        "location": (j.get("categories") or {}).get("location"),
+                        "workplace_type": j.get("workplaceType"),
+                    }
+                    for j in resp.json()
+                    if j.get("hostedUrl")
+                ]
 
-    matched_urls: list[str] = []
-    seen: set[str] = set()
+        # 3. Workday CXS (paginated POST, max 20 per page)
+        if "myworkdayjobs.com" in host and parts:
+            tenant = host.split(".")[0]
+            site = parts[-1]
+            base_url = board_url.rstrip("/")
 
-    for link in links:
-        href, text = link["href"], link["text"]
-        if not text or href in seen or not href.startswith("http"):
-            continue
-        if not include_re.search(text):
-            continue
-        if exclude_re and exclude_re.search(text):
-            continue
+            client.request_with_backoff("GET", board_url)
+            jitter_sleep(0.8, 2.0)
 
-        seen.add(href)
-        matched_urls.append(href)
+            api_url = f"{parsed.scheme}://{host}/wday/cxs/{tenant}/{site}/jobs"
+            listings: list[dict[str, str | None]] = []
+            total: int | None = None
 
-    return matched_urls
+            for page_num in range(max_pages):
+                offset = page_num * 20
+                if total is not None and offset >= total:
+                    break
 
+                resp = client.request_with_backoff(
+                    "POST",
+                    api_url,
+                    json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": ""},
+                    headers={"Content-Type": "application/json", "Accept": "application/json"},
+                )
+                if resp.status_code != 200:
+                    if page_num == 0:
+                        raise RuntimeError(f"Workday discovery failed: {board_url}")
+                    break
 
-def scrape_relevant_jobs(
-    board_url: str,
-    title_keywords: list[str],
-    desc_keywords: list[str] | None = None,
-    exclude_keywords: list[str] | None = None,
-) -> list[dict[str, Any]]:
-    # 1. Pre-filter on the listings page (avoids opening irrelevant jobs)
-    urls = collect_matching_job_urls(board_url, title_keywords, exclude_keywords)
+                payload = resp.json()
+                if page_num == 0:
+                    total = payload.get("total", 0)
 
-    desc_re = (
-        re.compile("|".join(map(re.escape, desc_keywords)), re.IGNORECASE)
-        if desc_keywords
-        else None
-    )
+                postings = payload.get("jobPostings") or []
+                if not postings:
+                    break
 
-    # 2. Extract only matching URLs and apply optional description-level filter
-    results: list[dict[str, Any]] = []
-    for url in urls:
-        job = extract_job(url)
-        text_blob = f"{job.get('title') or ''}\n{job.get('description') or ''}"
+                for p in postings:
+                    ext_path = p.get("externalPath")
+                    if ext_path:
+                        listings.append(
+                            {
+                                "url": f"{base_url}{ext_path}",
+                                "title": p.get("title"),
+                                "location": p.get("locationsText"),
+                                "workplace_type": None,
+                            }
+                        )
 
-        if desc_re and not desc_re.search(text_blob):
-            continue  # Discard immediately if description doesn't match
+                if len(postings) < 20:
+                    break
+                jitter_sleep(1.2, 3.2)
 
-        results.append(job)
+            return listings
 
-    return results
+        # 4. Oracle Recruiting Cloud
+        if "oraclecloud.com" in host and "sites" in parts:
+            site_idx = parts.index("sites")
+            if site_idx + 1 < len(parts):
+                site_num = parts[site_idx + 1]
+                api_url = (
+                    f"{parsed.scheme}://{host}/hcmRestApi/resources/latest/"
+                    f"recruitingCEJobRequisitions?onlyData=true"
+                    f"&expand=requisitionList.secondaryLocations"
+                    f"&finder=findReqs;siteNumber={site_num},limit=50,offset=0"
+                )
+                resp = client.request_with_backoff("GET", api_url)
+                if resp.status_code == 200:
+                    items = resp.json().get("items") or []
+                    req_list = items[0].get("requisitionList", []) if items else []
+                    oracle_listings: list[dict[str, str | None]] = []
+                    for r in req_list:
+                        if not r.get("Id"):
+                            continue
+                        sec_locs = [
+                            loc.get("Name")
+                            for loc in (r.get("secondaryLocations") or [])
+                            if isinstance(loc, dict) and loc.get("Name")
+                        ]
+                        all_locs = [r.get("PrimaryLocation"), *sec_locs]
+                        combined_loc = " | ".join(
+                            dict.fromkeys(str(l).strip() for l in all_locs if l)
+                        ) or None
+                        oracle_listings.append(
+                            {
+                                "url": f"{parsed.scheme}://{host}/hcmUI/CandidateExperience/en/sites/{site_num}/job/{r['Id']}",
+                                "title": r.get("Title"),
+                                "location": combined_loc,
+                                "workplace_type": r.get("WorkplaceType"),
+                            }
+                        )
+                    return oracle_listings
+
+        # 5. SuccessFactors / SSR HTML or XML sitemap
+        resp = client.request_with_backoff("GET", board_url)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Board discovery failed ({resp.status_code}): {board_url}")
+
+        if board_url.endswith(".xml") or "<urlset" in resp.text[:500]:
+            soup = BeautifulSoup(resp.text, "xml")
+            seen_xml: set[str] = set()
+            xml_listings: list[dict[str, str | None]] = []
+            for loc in soup.find_all("loc"):
+                href = loc.get_text(strip=True)
+                if not href.startswith("http") or href in seen_xml:
+                    continue
+                seen_xml.add(href)
+                slug_title = urlparse(href).path.replace("-", " ").replace("_", " ")
+                xml_listings.append(
+                    {"url": href, "title": slug_title, "location": None, "workplace_type": None}
+                )
+            return xml_listings
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        anchors = soup.find_all("a", href=True)
+        if len(anchors) < 3:
+            raise RuntimeError(f"Board looks like an empty JS shell: {board_url}")
+
+        seen_html: set[str] = set()
+        html_listings: list[dict[str, str | None]] = []
+        for a in anchors:
+            href = urljoin(board_url, a["href"])
+            text = (a.get_text(" ", strip=True) or a.get("aria-label") or "").strip()
+            if not href.startswith("http") or not text or href in seen_html:
+                continue
+            seen_html.add(href)
+            html_listings.append(
+                {"url": href, "title": text, "location": None, "workplace_type": None}
+            )
+        return html_listings
