@@ -4,18 +4,9 @@ import html
 import json
 import re
 from typing import Any
-
 import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
-}
-
 
 def html_to_text(raw_html: str | None) -> str | None:
     if not raw_html:
@@ -118,31 +109,27 @@ def extract_direct(url: str, timeout: int = 12) -> dict[str, Any] | None:
     except requests.RequestException:
         return None
 
-
 def extract_playwright(url: str, timeout_ms: int = 15000) -> dict[str, Any]:
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        page = browser.new_page()
-        page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
-
-        # Wait specifically until a JobPosting JSON-LD block is injected by the SPA
+        browser = p.chromium.launch(headless=True, args=LAMBDA_CHROMIUM_ARGS)
         try:
-            page.wait_for_function(
-                """() => Array.from(document.querySelectorAll('script[type="application/ld+json"]'))
-                    .some(s => (s.textContent || '').includes('JobPosting'))""",
-                timeout=8000,
-            )
-        except Exception:
-            # No JSON-LD appeared; give visible content a moment to finish rendering
-            page.wait_for_timeout(2000)
-
-        rendered_html = page.content()
-        browser.close()
+            page = browser.new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            try:
+                page.wait_for_function(
+                    """() => Array.from(document.querySelectorAll('script[type="application/ld+json"]'))
+                        .some(s => (s.textContent || '').includes('JobPosting'))""",
+                    timeout=8000,
+                )
+            except Exception:
+                page.wait_for_timeout(2000)
+            rendered_html = page.content()
+        finally:
+            browser.close()
 
     return parse_json_ld(rendered_html, url, method="playwright_jsonld") or parse_visible_text(
         rendered_html, url
     )
-
 
 def extract_job(url: str) -> dict[str, Any]:
     return extract_direct(url) or extract_playwright(url)

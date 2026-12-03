@@ -2,6 +2,7 @@ import re
 from typing import Any
 from playwright.sync_api import sync_playwright
 from extract import extract_job
+
 # Assume extract_job(url) from the two-path extractor is imported here
 
 
@@ -20,7 +21,7 @@ def collect_matching_job_urls(
     )
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, args=LAMBDA_CHROMIUM_ARGS)
         page = browser.new_page()
         page.goto(board_url, wait_until="domcontentloaded", timeout=timeout_ms)
         page.wait_for_timeout(3000)  # Let SPA job list render
