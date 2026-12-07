@@ -224,3 +224,5 @@ __marimo__/
 
 # AWS SAM build output
 .aws-sam/
+
+examples/

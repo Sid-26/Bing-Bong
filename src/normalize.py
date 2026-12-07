@@ -18,7 +18,10 @@ def fetch_board_listings(
     Fetch raw job listings (url, title, location, workplace_type) once per board.
     Workday only (both ignored for other ATSs), so Workday filters before we do:
     facets: appliedFacets keyed by the URL parameter name, with a list of ids,
-        e.g. {"locations": ["aea8255cf45601177996966c5aa70000"]}.
+        e.g. {"locations": ["aea8255cf45601177996966c5aa70000"]}. Keys are tenant-specific
+        (locations, locationCountry, Country, Location_Country, ...): copy them from the
+        query string a real career-site filter produces. board_url must not carry a
+        ?query, since posting links are built as board_url + externalPath.
     search_text: Workday's own free-text search box.
     """
     parsed = urlparse(board_url)

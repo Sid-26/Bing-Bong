@@ -21,9 +21,9 @@ def _build_word_regex(keywords: list[str] | None) -> re.Pattern[str] | None:
 def matches_title(
     title: str | None,
     title_keywords: list[str] | None,
-    seniority_flags: list[str] | None = None,
+    blacklist: list[str] | None = None,
 ) -> bool:
-    """Return True if title matches at least one keyword and zero seniority flags."""
+    """Return True if title matches at least one keyword and none of the blacklist words."""
     if not title or not title.strip():
         return False
 
@@ -31,7 +31,7 @@ def matches_title(
     if include_re and not include_re.search(title):
         return False
 
-    exclude_re = _build_word_regex(seniority_flags)
+    exclude_re = _build_word_regex(blacklist)
     if exclude_re and exclude_re.search(title):
         return False
 

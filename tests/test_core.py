@@ -4,23 +4,23 @@ from utils import canonicalize_url, hash_url
 
 
 TITLE_KWS = ["ml", "software", "developer", "analyst", "service desk"]
-SENIORITY_FLAGS = ["senior", "sr", "lead", "ii", "iv", "vi", "co-op", "intern"]
+BLACKLIST = ["senior", "sr", "lead", "ii", "iv", "vi", "co-op", "intern"]
 LOCATIONS = ["ontario", "toronto", "remote"]
 
 
 def test_title_word_boundaries_prevent_false_rejections():
     # "vi" must not reject "Service Desk"; "iv" must not reject "Creative"
-    assert matches_title("IT Service Desk Analyst", TITLE_KWS, SENIORITY_FLAGS)
-    assert matches_title("Creative Software Developer", TITLE_KWS, SENIORITY_FLAGS)
+    assert matches_title("IT Service Desk Analyst", TITLE_KWS, BLACKLIST)
+    assert matches_title("Creative Software Developer", TITLE_KWS, BLACKLIST)
     # "ml" must not match inside "HTML"
-    assert not matches_title("HTML Designer", ["ml"], SENIORITY_FLAGS)
+    assert not matches_title("HTML Designer", ["ml"], BLACKLIST)
 
 
-def test_seniority_flags_block_senior_and_roman_numerals():
-    assert not matches_title("Senior Software Developer", TITLE_KWS, SENIORITY_FLAGS)
-    assert not matches_title("Sr. Data Analyst", TITLE_KWS, SENIORITY_FLAGS)
-    assert not matches_title("Software Developer II", TITLE_KWS, SENIORITY_FLAGS)
-    assert not matches_title("Software Developer (Co-op)", TITLE_KWS, SENIORITY_FLAGS)
+def test_blacklist_blocks_senior_and_roman_numerals():
+    assert not matches_title("Senior Software Developer", TITLE_KWS, BLACKLIST)
+    assert not matches_title("Sr. Data Analyst", TITLE_KWS, BLACKLIST)
+    assert not matches_title("Software Developer II", TITLE_KWS, BLACKLIST)
+    assert not matches_title("Software Developer (Co-op)", TITLE_KWS, BLACKLIST)
 
 
 def test_location_two_stage_rules():

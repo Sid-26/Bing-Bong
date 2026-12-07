@@ -10,11 +10,16 @@ import boto3
 logger = logging.getLogger(__name__)
 
 # Each profile is a folder in the config bucket:
-#   profiles/<profile_id>/config.json     search settings plus discord_webhook_url, profile_name
-#                                         (label shown on alerts), active (default true) and
-#                                         seed_mode (default false)
-#   profiles/<profile_id>/companies.json  boards to scrape, grouped by ATS
+#   profiles/<profile_id>/config.json  search settings (title_keywords, blacklist,
+#                                      location_keywords, desc_keywords) plus
+#                                      discord_webhook_url, profile_name (label shown on
+#                                      alerts), active (default true), seed_mode (default
+#                                      false) and boards_file
+# boards_file is a full S3 key from the bucket root (any folder), e.g.
+# "profiles/sid/boards.json" or "shared/tech.json". It holds the boards to scrape, grouped
+# by ATS. When a profile sets none, DEFAULT_BOARDS_FILE at the bucket root is used.
 PROFILES_PREFIX = "profiles/"
+DEFAULT_BOARDS_FILE = "boards.json"
 
 
 def _get_json(s3: Any, bucket: str, key: str) -> Any:
@@ -42,18 +47,20 @@ def load_profile_config(profile_id: str) -> dict[str, Any]:
     """
     Read one profile's settings from s3://$CONFIG_BUCKET/profiles/<profile_id>/.
 
-    config.json holds title_keywords, seniority_flags, location_keywords,
-    desc_keywords, discord_webhook_url, active and seed_mode. companies.json holds
-    the boards to scrape, grouped by ATS. Returns the config plus the folder name
-    as "profile_id" and a flat "companies" list. Raises if either file is missing
-    or invalid; the caller decides whether to skip the profile.
+    config.json holds title_keywords, blacklist, location_keywords, desc_keywords,
+    discord_webhook_url, profile_name, active, seed_mode and boards_file. The boards
+    file is the S3 key named by boards_file (from the bucket root, so it may live in
+    any folder; default boards.json at the root) and holds the boards to scrape,
+    grouped by ATS. Returns the config plus the folder name as "profile_id" and a
+    flat "companies" list. Raises if either file is missing or invalid; the caller
+    decides whether to skip the profile.
     """
     bucket = os.environ["CONFIG_BUCKET"]
     s3 = boto3.client("s3")
-    prefix = f"{PROFILES_PREFIX}{profile_id}/"
 
-    config = _get_json(s3, bucket, f"{prefix}config.json")
-    raw_companies = _get_json(s3, bucket, f"{prefix}companies.json")
+    config = _get_json(s3, bucket, f"{PROFILES_PREFIX}{profile_id}/config.json")
+    boards_key = (config.get("boards_file") or DEFAULT_BOARDS_FILE).lstrip("/")
+    raw_companies = _get_json(s3, bucket, boards_key)
     return {
         **config,
         "profile_id": profile_id,

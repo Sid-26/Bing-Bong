@@ -63,20 +63,22 @@ def _put_json(s3, key, obj):
 
 
 def _boards(*urls):
-    """companies.json shape: {ats: [{name, url}, ...]}"""
+    """Boards file shape: {ats: [{name, url}, ...]}"""
     return {
         "greenhouse": [{"name": url.rsplit("/", 1)[-1].title(), "url": url} for url in urls]
     }
 
 
 def _add_profile(env, profile_id, search_config, boards, *, webhook=None, active=True, seed_mode=False):
-    """A profile is a folder in S3: config.json (search settings, webhook, flags) and companies.json."""
-    config = {**search_config, "active": active, "seed_mode": seed_mode}
+    """A profile is a folder in S3: config.json (search settings, webhook, flags) plus a
+    boards file that config.json names with boards_file (here inside the same folder)."""
+    boards_key = f"profiles/{profile_id}/boards.json"
+    config = {**search_config, "active": active, "seed_mode": seed_mode, "boards_file": boards_key}
     if webhook:
         config["discord_webhook_url"] = webhook
     _put_json(env["s3"], f"profiles/{profile_id}/config.json", config)
     if boards is not None:
-        _put_json(env["s3"], f"profiles/{profile_id}/companies.json", boards)
+        _put_json(env["s3"], boards_key, boards)
 
 
 def _seed_two_profiles(env):
@@ -86,7 +88,7 @@ def _seed_two_profiles(env):
         "sid",
         {
             "title_keywords": ["software", "data"],
-            "seniority_flags": ["senior"],
+            "blacklist": ["senior"],
             "location_keywords": ["toronto", "ontario", "remote"],
             "desc_keywords": ["python"],
         },
@@ -98,7 +100,7 @@ def _seed_two_profiles(env):
         "family",
         {
             "title_keywords": ["analyst", "data"],
-            "seniority_flags": ["senior"],
+            "blacklist": ["senior"],
             "location_keywords": ["toronto", "ontario", "remote"],
             "desc_keywords": ["sql"],
         },
@@ -222,7 +224,15 @@ def test_workday_facets_are_passed_to_fetch(aws_env, monkeypatch):
 
     def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
         seen.append(facets)
-        return []
+        # Non-empty, so the empty-result fallback (a retry without facets) is not triggered
+        return [
+            {
+                "url": f"{board_url}/job/1",
+                "title": "Data Analyst",
+                "location": "Toronto, ON",
+                "workplace_type": None,
+            }
+        ]
 
     monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
     handlers.discover_handler({}, None)
@@ -293,6 +303,145 @@ def test_skip_location_keywords_applies_per_board_in_both_stages(aws_env, monkey
     assert body["profiles"][0]["location_keywords"] == []
 
 
+VANCOUVER_JOB = {
+    "url": f"{ACME_URL}/jobs/1",
+    "title": "Data Engineer",
+    "location": "Vancouver, BC",
+    "workplace_type": None,
+}
+TORONTO_JOB = {
+    "url": f"{ACME_URL}/jobs/2",
+    "title": "Data Analyst",
+    "location": "Toronto, ON",
+    "workplace_type": None,
+}
+
+
+def _facet_profile(env, **board_extra):
+    """A profile that only wants Toronto, watching one board that is entered with board_extra."""
+    _add_profile(
+        env,
+        "sid",
+        {"title_keywords": ["data"], "location_keywords": ["toronto"]},
+        {"greenhouse": [{"name": "Acme", "url": ACME_URL, **board_extra}]},
+    )
+
+
+def _queued_bodies(env):
+    msgs = env["sqs"].receive_message(QueueUrl=env["scrape_q"], MaxNumberOfMessages=10)
+    return [json.loads(m["Body"]) for m in msgs.get("Messages", [])]
+
+
+def test_location_facet_makes_the_api_the_location_filter(aws_env, monkeypatch):
+    _facet_profile(aws_env, facets={"locations": ["abc"]})
+    monkeypatch.setattr(
+        handlers,
+        "fetch_board_listings",
+        lambda *a, **kw: [VANCOUVER_JOB, TORONTO_JOB],
+    )
+
+    # The facet already filtered by place, so location_keywords are not applied
+    assert handlers.discover_handler({}, None) == {"enqueued": 2, "errors": []}
+    assert all(b["profiles"][0]["location_keywords"] == [] for b in _queued_bodies(aws_env))
+
+
+def test_a_non_location_facet_still_uses_location_keywords(aws_env, monkeypatch):
+    _facet_profile(aws_env, facets={"timeType": ["abc"]})
+    monkeypatch.setattr(
+        handlers,
+        "fetch_board_listings",
+        lambda *a, **kw: [VANCOUVER_JOB, TORONTO_JOB],
+    )
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+    body = _queued_bodies(aws_env)[0]
+    assert body["url"] == TORONTO_JOB["url"]
+    assert body["profiles"][0]["location_keywords"] == ["toronto"]
+
+
+def test_explicit_skip_false_overrides_the_location_facet(aws_env, monkeypatch):
+    _facet_profile(aws_env, facets={"locations": ["abc"]}, skip_location_keywords=False)
+    monkeypatch.setattr(
+        handlers,
+        "fetch_board_listings",
+        lambda *a, **kw: [VANCOUVER_JOB, TORONTO_JOB],
+    )
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+    assert _queued_bodies(aws_env)[0]["url"] == TORONTO_JOB["url"]
+
+
+@pytest.mark.parametrize("facet_failure", ["raises", "returns_nothing"])
+def test_failed_facets_fall_back_to_location_keywords(aws_env, monkeypatch, facet_failure):
+    _facet_profile(aws_env, facets={"locations": ["stale-id"]})
+    calls = []
+
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+        calls.append(facets)
+        if facets:
+            if facet_failure == "raises":
+                raise RuntimeError("Workday discovery failed")
+            return []
+        return [VANCOUVER_JOB, TORONTO_JOB]
+
+    monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
+
+    res = handlers.discover_handler({}, None)
+
+    # Facets first, then one retry without them
+    assert calls == [{"locations": ["stale-id"]}, None]
+    # The unfiltered board is narrowed by location_keywords, in Stage 1 and in the message
+    assert res == {"enqueued": 1, "errors": []}
+    body = _queued_bodies(aws_env)[0]
+    assert body["url"] == TORONTO_JOB["url"]
+    assert body["profiles"][0]["location_keywords"] == ["toronto"]
+
+
+def test_fallback_ignores_an_explicit_skip_because_nothing_filtered_the_location(
+    aws_env, monkeypatch
+):
+    _facet_profile(aws_env, facets={"locations": ["stale-id"]}, skip_location_keywords=True)
+
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+        return [] if facets else [VANCOUVER_JOB, TORONTO_JOB]
+
+    monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+    assert _queued_bodies(aws_env)[0]["url"] == TORONTO_JOB["url"]
+
+
+def test_board_is_reported_as_an_error_when_the_retry_fails_too(aws_env, monkeypatch):
+    _facet_profile(aws_env, facets={"locations": ["abc"]})
+    calls = []
+
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+        calls.append(facets)
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
+
+    res = handlers.discover_handler({}, None)
+
+    assert len(calls) == 2
+    assert res["enqueued"] == 0
+    assert len(res["errors"]) == 1 and res["errors"][0].startswith("Acme")
+
+
+def test_board_without_facets_is_fetched_once_even_when_empty(aws_env, monkeypatch):
+    _facet_profile(aws_env)
+    calls = []
+
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+        calls.append(facets)
+        return []
+
+    monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 0, "errors": []}
+    assert calls == [None]
+
+
 def test_discover_skips_inactive_and_broken_profiles(aws_env, monkeypatch):
     # ok: valid config.json and companies.json
     _add_profile(aws_env, "ok", {"title_keywords": ["data"]}, _boards(ACME_URL))
@@ -315,15 +464,41 @@ def test_discover_skips_inactive_and_broken_profiles(aws_env, monkeypatch):
     assert res == {"enqueued": 0, "errors": []}
 
 
-def test_load_profile_config_returns_search_settings_and_flat_companies(aws_env):
+def test_load_profile_config_defaults_to_boards_json_at_the_bucket_root(aws_env):
     _put_json(aws_env["s3"], "profiles/sid/config.json", {"title_keywords": ["data"]})
-    _put_json(aws_env["s3"], "profiles/sid/companies.json", _boards(ACME_URL))
+    _put_json(aws_env["s3"], "boards.json", _boards(ACME_URL))
 
     cfg = load_profile_config("sid")
 
     assert cfg["profile_id"] == "sid"
     assert cfg["title_keywords"] == ["data"]
     assert cfg["companies"] == [{"name": "Acme", "url": ACME_URL, "ats": "greenhouse"}]
+
+
+def test_boards_file_can_live_in_any_folder(aws_env):
+    s3 = aws_env["s3"]
+    # A leading slash is tolerated; the key is read from the bucket root
+    _put_json(s3, "profiles/sid/config.json", {"boards_file": "/shared/tech.json"})
+    _put_json(s3, "shared/tech.json", _boards(GLOBEX_URL))
+    # The root default and the profile folder's own files must not be picked up instead
+    _put_json(s3, "boards.json", _boards(ACME_URL))
+    _put_json(s3, "profiles/sid/boards.json", _boards(ACME_URL))
+
+    cfg = load_profile_config("sid")
+
+    assert cfg["companies"] == [{"name": "Globex", "url": GLOBEX_URL, "ats": "greenhouse"}]
+
+
+def test_a_shared_boards_file_serves_several_profiles(aws_env):
+    s3 = aws_env["s3"]
+    _put_json(s3, "profiles/sid/config.json", {"title_keywords": ["data"]})
+    _put_json(s3, "profiles/family/config.json", {"title_keywords": ["analyst"]})
+    _put_json(s3, "boards.json", _boards(ACME_URL))
+
+    assert [c["url"] for c in load_profile_config("sid")["companies"]] == [ACME_URL]
+    assert [c["url"] for c in load_profile_config("family")["companies"]] == [ACME_URL]
+    # boards.json at the root is not mistaken for a profile folder
+    assert sorted(list_profile_ids()) == ["family", "sid"]
 
 
 def test_list_profile_ids_returns_the_folders_under_profiles(aws_env):

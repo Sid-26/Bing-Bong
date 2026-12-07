@@ -34,6 +34,53 @@ def _get_store() -> DynamoJobStore:
     return DynamoJobStore()
 
 
+# Workday facet keys are tenant-specific (locations, locationCountry, Country, ...), so a
+# facet counts as a location filter when its key name contains one of these
+_LOCATION_FACET_HINTS = ("location", "country")
+
+
+def _has_location_facet(comp: dict[str, Any]) -> bool:
+    return any(
+        hint in str(key).lower() and bool(values)
+        for key, values in (comp.get("facets") or {}).items()
+        for hint in _LOCATION_FACET_HINTS
+    )
+
+
+def _fetch_listings(comp: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+    """
+    Fetch one board. Returns (listings, facets_dropped). A board with facets is tried
+    with them first (the API filters server-side). If that request fails or returns
+    nothing (a stale facet id fails silently that way), it is fetched once more with no
+    facets and facets_dropped is True, so the caller falls back to location_keywords.
+    """
+
+    def fetch(facets: dict[str, Any] | None) -> list[dict[str, Any]]:
+        return fetch_board_listings(
+            comp["url"],
+            max_pages=comp["max_pages"],
+            proxy_url=comp.get("proxy_url"),
+            facets=facets,
+            search_text=comp.get("search_text"),
+        )
+
+    facets = comp.get("facets")
+    if not facets:
+        return fetch(None), False
+    try:
+        listings = fetch(facets)
+        if listings:
+            return listings, False
+        logger.warning(
+            "Facets returned no postings for %s; retrying without them", comp["name"]
+        )
+    except Exception as exc:
+        logger.warning(
+            "Facet request failed for %s (%s); retrying without facets", comp["name"], exc
+        )
+    return fetch(None), True
+
+
 def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     """
     Triggered by EventBridge Scheduler (active profiles, their search settings and
@@ -42,12 +89,19 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     {"profiles": [...], "companies": ["RBC", "Bell"], "max_pages": 2, "seed_mode": true}
     Each profile in "profiles" must carry its own "companies" list of board entries.
 
-    Optional per-board settings in a companies.json entry:
-      facets: Workday appliedFacets, e.g. {"locations": ["<id>"]}
+    Optional per-board settings in a boards file entry:
+      facets: Workday appliedFacets, e.g. {"locations": ["<id>"]}. Keys are tenant-specific.
       search_text: Workday's free-text search (use separate entries for separate terms)
-      skip_location_keywords: true when facets already cover location, so the profile's
-        location_keywords are not applied to this board (Stage 1 or Stage 2)
+      skip_location_keywords: overrides the location rule below
       max_pages: pages of 20 postings to fetch
+
+    Location: the board's own filtering comes first. When the facets include a location
+    facet the API has already filtered by place, so the profile's location_keywords are
+    not applied to that board (Stage 1 or Stage 2). With no facets, or none for location,
+    the keywords apply. If the facet request fails or returns nothing, the board is
+    fetched without facets and the keywords apply after all. An explicit
+    skip_location_keywords true/false on the entry overrides the auto rule (a board
+    that fell back to no facets always uses the keywords).
     """
     sqs = _get_sqs()
     store = _get_store()
@@ -69,7 +123,7 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         watcher = {
             "profile_id": prof["profile_id"],
             "title_keywords": prof.get("title_keywords", []),
-            "seniority_flags": prof.get("seniority_flags", []),
+            "blacklist": prof.get("blacklist", []),
             "location_keywords": prof.get("location_keywords", []),
             "desc_keywords": prof.get("desc_keywords", []),
             "seed_mode": seed_mode,
@@ -107,14 +161,12 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 comp["max_pages"],
             )
 
-            # With no location keywords matches_location passes everything, and this
-            # copy travels in the SQS message, so Extract's Stage 2 skips it as well
-            board_watcher = (
-                {**watcher, "location_keywords": []}
-                if comp.get("skip_location_keywords")
-                else watcher
-            )
-            group["watchers"].append(board_watcher)
+            # Explicit flag wins; otherwise a location facet means the API already filtered
+            if "skip_location_keywords" in comp:
+                skip_location = bool(comp["skip_location_keywords"])
+            else:
+                skip_location = _has_location_facet(comp)
+            group["watchers"].append((watcher, skip_location))
 
     enqueued = 0
     errors: list[str] = []
@@ -122,28 +174,31 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     for group in company_groups.values():
         comp = group["company"]
         try:
-            listings = fetch_board_listings(
-                comp["url"],
-                max_pages=comp["max_pages"],
-                proxy_url=comp.get("proxy_url"),
-                facets=comp.get("facets"),
-                search_text=comp.get("search_text"),
-            )
+            listings, facets_dropped = _fetch_listings(comp)
         except Exception as exc:
             logger.exception("Board discovery failed for %s: %s", comp["name"], exc)
             errors.append(f"{comp['name']}: {exc}")
             continue
+
+        # With no location keywords matches_location passes everything, and this copy
+        # travels in the SQS message, so Extract's Stage 2 skips location as well
+        board_watchers = [
+            {**watcher, "location_keywords": []}
+            if skip_location and not facets_dropped
+            else watcher
+            for watcher, skip_location in group["watchers"]
+        ]
 
         url_to_watchers: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
         for item in listings:
             item_url = item.get("url")
             if not item_url:
                 continue
-            for watcher in group["watchers"]:
+            for watcher in board_watchers:
                 if not matches_title(
                     item.get("title"),
                     watcher["title_keywords"],
-                    watcher["seniority_flags"],
+                    watcher["blacklist"],
                 ):
                     continue
                 if not matches_location(
@@ -194,7 +249,7 @@ def _match_profile(prof: dict[str, Any], job: dict[str, Any], blob: str) -> list
     if not matches_title(
         job.get("title"),
         prof.get("title_keywords"),
-        prof.get("seniority_flags"),
+        prof.get("blacklist"),
     ):
         return None
 
