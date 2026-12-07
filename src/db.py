@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import random
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from utils import utc_now, canonicalize_url, hash_url, content_hash
@@ -14,6 +16,12 @@ from botocore.exceptions import ClientError
 #   False = processed (by the cron, whether it succeeded or failed) or extraction failed
 # It never goes back to True. The cleanup job deletes False rows once they are old enough.
 
+# BatchGetItem hands back UnprocessedKeys when the table is throttled. Retry with
+# exponential backoff and give up after this many calls instead of hammering the table.
+BATCH_GET_MAX_ATTEMPTS = 5
+BATCH_GET_BACKOFF_BASE_SECONDS = 0.2
+BATCH_GET_BACKOFF_CAP_SECONDS = 2.0
+
 
 class DynamoJobStore:
     def __init__(self, table_name: str | None = None) -> None:
@@ -22,7 +30,12 @@ class DynamoJobStore:
         self.table = self.dynamodb.Table(self.table_name)
 
     def _batch_get_jobs(self, url_hashes: list[str], projection: str) -> list[dict[str, Any]]:
-        """BatchGetItem on the jobs table in chunks of 100, retrying unprocessed keys."""
+        """
+        BatchGetItem on the jobs table in chunks of 100. Unprocessed keys are retried
+        with exponential backoff and jitter; after BATCH_GET_MAX_ATTEMPTS calls this
+        raises, because silently dropping keys would make known postings look new
+        (re-extracted) or already-sent alerts look unsent (duplicate Discord posts).
+        """
         items: list[dict[str, Any]] = []
         for i in range(0, len(url_hashes), 100):
             request_items = {
@@ -31,10 +44,26 @@ class DynamoJobStore:
                     "ProjectionExpression": projection,
                 }
             }
+            attempt = 0
             while request_items:
                 resp = self.dynamodb.batch_get_item(RequestItems=request_items)
                 items.extend(resp.get("Responses", {}).get(self.table_name, []))
                 request_items = resp.get("UnprocessedKeys") or {}
+                if not request_items:
+                    break
+
+                attempt += 1
+                if attempt >= BATCH_GET_MAX_ATTEMPTS:
+                    unprocessed = len(request_items[self.table_name]["Keys"])
+                    raise RuntimeError(
+                        f"DynamoDB still throttling after {attempt} attempts: "
+                        f"{unprocessed} keys unprocessed"
+                    )
+                delay = min(
+                    BATCH_GET_BACKOFF_CAP_SECONDS,
+                    BATCH_GET_BACKOFF_BASE_SECONDS * 2**attempt,
+                )
+                time.sleep(delay * random.uniform(0.5, 1.0))
         return items
 
     def filter_pending_urls(
@@ -94,12 +123,15 @@ class DynamoJobStore:
         job: dict[str, Any],
         company: str,
         evaluated_profile_ids: list[str],
+        matched_profile_ids: list[str] | None = None,
     ) -> str:
         """
-        Persist lightweight metadata only (under 1 KB) and merge newly evaluated
-        profile_ids into the evaluated_profiles set. Raw description is not stored.
-        is_active is set to True only when the row is created; a row that is already
-        marked inactive stays inactive.
+        Persist lightweight metadata only (under 1 KB) and merge profile_ids into two
+        sets: evaluated_profiles (ran through extraction, Discover never repeats it)
+        and matched_profiles (passed every one of the profile's filters, whether or not
+        an alert was sent). Raw description is not stored. is_active is set to True
+        only when the row is created; a row that is already marked inactive stays
+        inactive.
         """
         now = utc_now()
         canon = canonicalize_url(job["url"])
@@ -128,10 +160,18 @@ class DynamoJobStore:
             ":active": True,
         }
 
+        # DynamoDB sets cannot be empty, so only add the ones that have members
+        add_clauses: list[str] = []
         cleaned_pids = {pid for pid in evaluated_profile_ids if pid}
         if cleaned_pids:
-            update_expr += " ADD evaluated_profiles :pids"
+            add_clauses.append("evaluated_profiles :pids")
             expr_values[":pids"] = cleaned_pids
+        matched_pids = {pid for pid in (matched_profile_ids or []) if pid}
+        if matched_pids:
+            add_clauses.append("matched_profiles :matched")
+            expr_values[":matched"] = matched_pids
+        if add_clauses:
+            update_expr += " ADD " + ", ".join(add_clauses)
 
         self.table.update_item(
             Key={"url_hash": u_hash},

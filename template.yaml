@@ -57,6 +57,14 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          # Keep the 3 newest old versions of each file for rollback; expire older ones after 30 days
+          - Id: ExpireOldConfigVersions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+              NewerNoncurrentVersions: 3
 
   ScrapeJobsDLQ:
     Type: AWS::SQS::Queue

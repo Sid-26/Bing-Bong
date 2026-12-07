@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import time
 from collections import defaultdict
 from typing import Any
 
@@ -14,10 +15,15 @@ from db import DynamoJobStore
 from extract import extract_job
 from filters import find_keyword_hits, matches_location, matches_title
 from normalize import fetch_board_listings
-from profiles import load_active_profiles, load_webhook_url
+from profiles import load_active_profiles, load_notify_settings
+from utils import format_posted_date
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
+
+# Extract stops its HTTP work this long before Lambda would kill it, so the except
+# block (which marks a posting processed on its last attempt) always gets to run
+EXTRACT_DEADLINE_MARGIN_SECONDS = 10.0
 
 
 def _get_sqs() -> Any:
@@ -35,6 +41,13 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     optional overrides:
     {"profiles": [...], "companies": ["RBC", "Bell"], "max_pages": 2, "seed_mode": true}
     Each profile in "profiles" must carry its own "companies" list of board entries.
+
+    Optional per-board settings in a companies.json entry:
+      facets: Workday appliedFacets, e.g. {"locations": ["<id>"]}
+      search_text: Workday's free-text search (use separate entries for separate terms)
+      skip_location_keywords: true when facets already cover location, so the profile's
+        location_keywords are not applied to this board (Stage 1 or Stage 2)
+      max_pages: pages of 20 postings to fetch
     """
     sqs = _get_sqs()
     store = _get_store()
@@ -79,8 +92,13 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 event.get("max_pages") or comp.get("max_pages") or default_max_pages
             )
 
+            # Boards that differ in facets or search text are different fetches
             key = json.dumps(
-                [comp["url"].strip().lower(), comp.get("facets") or {}],
+                [
+                    comp["url"].strip().lower(),
+                    comp.get("facets") or {},
+                    (comp.get("search_text") or "").strip().lower(),
+                ],
                 sort_keys=True,
             )
             group = company_groups.setdefault(key, {"company": comp, "watchers": []})
@@ -88,7 +106,15 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 int(group["company"]["max_pages"]),
                 comp["max_pages"],
             )
-            group["watchers"].append(watcher)
+
+            # With no location keywords matches_location passes everything, and this
+            # copy travels in the SQS message, so Extract's Stage 2 skips it as well
+            board_watcher = (
+                {**watcher, "location_keywords": []}
+                if comp.get("skip_location_keywords")
+                else watcher
+            )
+            group["watchers"].append(board_watcher)
 
     enqueued = 0
     errors: list[str] = []
@@ -101,6 +127,7 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 max_pages=comp["max_pages"],
                 proxy_url=comp.get("proxy_url"),
                 facets=comp.get("facets"),
+                search_text=comp.get("search_text"),
             )
         except Exception as exc:
             logger.exception("Board discovery failed for %s: %s", comp["name"], exc)
@@ -143,7 +170,6 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                         {
                             "company": comp["name"],
                             "url": url,
-                            "proxy_url": comp.get("proxy_url"),
                             "profiles": [url_to_watchers[url][pid] for pid in pids],
                         }
                     ),
@@ -160,63 +186,109 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     return {"enqueued": enqueued, "errors": errors}
 
 
-def extract_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
-    """Triggered by ScrapeJobsQueue (SQS)."""
+def _match_profile(prof: dict[str, Any], job: dict[str, Any], blob: str) -> list[str] | None:
+    """
+    Stage 2 filters for one profile (title, location, description keywords). Returns
+    the description keyword hits when the job passes all of them, otherwise None.
+    """
+    if not matches_title(
+        job.get("title"),
+        prof.get("title_keywords"),
+        prof.get("seniority_flags"),
+    ):
+        return None
+
+    if not matches_location(
+        job.get("location"),
+        job.get("workplace_type"),
+        prof.get("location_keywords"),
+        allow_missing=False,
+    ):
+        return None
+
+    desc_kws = prof.get("desc_keywords") or []
+    hits = find_keyword_hits(blob, desc_kws)
+    if desc_kws and not hits:
+        return None
+    return hits
+
+
+def _build_embed(item: dict[str, Any], profile_name: str) -> dict[str, Any]:
+    """One Discord embed per alert: linked title, Location, Matched, Posted (when known), profile footer."""
+    fields = [
+        {"name": "Location", "value": item["location"][:250], "inline": True},
+        {
+            "name": "Matched",
+            "value": (", ".join(item["match_reasons"]) or "Title + Location")[:200],
+            "inline": True,
+        },
+    ]
+    posted = format_posted_date(item.get("posted_date"))
+    if posted:
+        fields.append({"name": "Posted", "value": posted, "inline": True})
+
+    return {
+        "title": f"{item['company']} - {item['title']}"[:250],
+        "url": item["url"],
+        "color": 5793266,
+        "fields": fields,
+        "footer": {"text": f"Profile: {profile_name}"[:200]},
+    }
+
+
+def extract_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """Triggered by ScrapeJobsQueue (SQS, BatchSize 1)."""
     sqs = _get_sqs()
     store = _get_store()
     discord_queue_url = os.environ["DISCORD_QUEUE_URL"]
     failures = []
 
+    # Absolute time.monotonic() deadline for the HTTP calls; no context (local runs) = none
+    deadline = None
+    if context is not None:
+        remaining_s = context.get_remaining_time_in_millis() / 1000
+        deadline = time.monotonic() + remaining_s - EXTRACT_DEADLINE_MARGIN_SECONDS
+
     for record in event.get("Records", []):
         try:
             msg = json.loads(record["body"])
-            job = extract_job(msg["url"], proxy_url=msg.get("proxy_url"))
+            job = extract_job(msg["url"], deadline=deadline)
             profiles = msg.get("profiles", [])
+
+            blob = f"{job.get('title') or ''}\n{job.get('description') or ''}"
+
+            # Profiles that pass all of their filters, with their description keyword hits
+            matches: list[tuple[dict[str, Any], list[str]]] = []
+            for prof in profiles:
+                hits = _match_profile(prof, job, blob)
+                if hits is not None:
+                    matches.append((prof, hits))
 
             url_hash = store.record_job_evaluation(
                 job=job,
                 company=msg["company"],
                 evaluated_profile_ids=[p["profile_id"] for p in profiles],
+                matched_profile_ids=[p["profile_id"] for p, _ in matches],
             )
 
-            blob = f"{job.get('title') or ''}\n{job.get('description') or ''}"
-
-            for prof in profiles:
-                if not matches_title(
-                    job.get("title"),
-                    prof.get("title_keywords"),
-                    prof.get("seniority_flags"),
-                ):
+            for prof, hits in matches:
+                if prof.get("seed_mode"):
                     continue
-
-                if not matches_location(
-                    job.get("location"),
-                    job.get("workplace_type"),
-                    prof.get("location_keywords"),
-                    allow_missing=False,
-                ):
-                    continue
-
-                desc_kws = prof.get("desc_keywords") or []
-                hits = find_keyword_hits(blob, desc_kws)
-                if desc_kws and not hits:
-                    continue
-
-                if not prof.get("seed_mode"):
-                    sqs.send_message(
-                        QueueUrl=discord_queue_url,
-                        MessageBody=json.dumps(
-                            {
-                                "profile_id": prof["profile_id"],
-                                "url_hash": url_hash,
-                                "company": msg["company"],
-                                "title": job.get("title") or "Untitled Role",
-                                "location": job.get("location") or job.get("workplace_type") or "Unspecified",
-                                "url": job["url"],
-                                "match_reasons": hits,
-                            }
-                        ),
-                    )
+                sqs.send_message(
+                    QueueUrl=discord_queue_url,
+                    MessageBody=json.dumps(
+                        {
+                            "profile_id": prof["profile_id"],
+                            "url_hash": url_hash,
+                            "company": msg["company"],
+                            "title": job.get("title") or "Untitled Role",
+                            "location": job.get("location") or job.get("workplace_type") or "Unspecified",
+                            "url": job["url"],
+                            "posted_date": job.get("posted_date"),
+                            "match_reasons": hits,
+                        }
+                    ),
+                )
         except Exception as exc:
             logger.exception("Extraction failed for record %s: %s", record["messageId"], exc)
             failures.append({"itemIdentifier": record["messageId"]})
@@ -257,7 +329,7 @@ def notify_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     failures = []
     for profile_id, entries in grouped.items():
         try:
-            webhook_url = load_webhook_url(profile_id)
+            webhook_url, profile_name = load_notify_settings(profile_id)
         except Exception as exc:
             # Missing or unreadable config may be temporary: fail these messages so SQS retries
             logger.exception("Could not read config for profile %s: %s", profile_id, exc)
@@ -281,22 +353,7 @@ def notify_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
         for i in range(0, len(entries), 10):
             batch = entries[i : i + 10]
-            embeds = [
-                {
-                    "title": f"{item['company']} - {item['title']}"[:250],
-                    "url": item["url"],
-                    "color": 5793266,
-                    "fields": [
-                        {"name": "Location", "value": item["location"][:250], "inline": True},
-                        {
-                            "name": "Matched",
-                            "value": (", ".join(item["match_reasons"]) or "Title + Location")[:200],
-                            "inline": True,
-                        },
-                    ],
-                }
-                for _, item in batch
-            ]
+            embeds = [_build_embed(item, profile_name) for _, item in batch]
 
             try:
                 resp = cffi_requests.post(webhook_url, json={"embeds": embeds}, timeout=10)

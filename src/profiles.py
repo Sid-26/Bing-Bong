@@ -10,8 +10,9 @@ import boto3
 logger = logging.getLogger(__name__)
 
 # Each profile is a folder in the config bucket:
-#   profiles/<profile_id>/config.json     search settings plus discord_webhook_url,
-#                                         active (default true) and seed_mode (default false)
+#   profiles/<profile_id>/config.json     search settings plus discord_webhook_url, profile_name
+#                                         (label shown on alerts), active (default true) and
+#                                         seed_mode (default false)
 #   profiles/<profile_id>/companies.json  boards to scrape, grouped by ATS
 PROFILES_PREFIX = "profiles/"
 
@@ -78,14 +79,16 @@ def load_active_profiles() -> list[dict[str, Any]]:
     return profiles
 
 
-def load_webhook_url(profile_id: str) -> str | None:
+def load_notify_settings(profile_id: str) -> tuple[str | None, str]:
     """
-    Discord webhook for one profile, read from its config.json only. Returns None
-    when the profile is inactive or has no webhook set. Raises if config.json is
-    missing or unreadable.
+    What Notify needs for one profile, from a single read of its config.json:
+    (discord webhook url, display name). The webhook is None when the profile is
+    inactive or has none set. The display name is "profile_name" from config.json,
+    falling back to the folder name. Raises if config.json is missing or unreadable.
     """
     bucket = os.environ["CONFIG_BUCKET"]
     config = _get_json(boto3.client("s3"), bucket, f"{PROFILES_PREFIX}{profile_id}/config.json")
+    profile_name = config.get("profile_name") or profile_id
     if not config.get("active", True):
-        return None
-    return config.get("discord_webhook_url") or None
+        return None, profile_name
+    return config.get("discord_webhook_url") or None, profile_name

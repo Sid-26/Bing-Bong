@@ -1,4 +1,5 @@
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -7,10 +8,11 @@ import pytest
 from botocore.exceptions import ClientError
 from moto import mock_aws
 
+import db
 import handlers
 from db import DynamoJobStore
-from profiles import list_profile_ids, load_profile_config, load_webhook_url
-from utils import canonicalize_url, hash_url
+from profiles import list_profile_ids, load_notify_settings, load_profile_config
+from utils import canonicalize_url, format_posted_date, hash_url
 
 BUCKET = "job-scraper-config-test"
 ACME_URL = "https://boards.greenhouse.io/acme"
@@ -111,7 +113,7 @@ def test_shared_board_dedupes_and_fans_out_to_both_profiles(aws_env, monkeypatch
     board_calls = []
 
     # Mirrors the real fetch_board_listings signature so a bad call would fail here
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None):
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
         board_calls.append((board_url, max_pages))
         return [
             {
@@ -132,7 +134,7 @@ def test_shared_board_dedupes_and_fans_out_to_both_profiles(aws_env, monkeypatch
     monkeypatch.setattr(
         handlers,
         "extract_job",
-        lambda url, proxy_url=None: {
+        lambda url, proxy_url=None, deadline=None: {
             "method": "greenhouse_api",
             "url": url,
             "title": "Data Engineer",
@@ -149,6 +151,7 @@ def test_shared_board_dedupes_and_fans_out_to_both_profiles(aws_env, monkeypatch
     # 2. Extract runs once and queues 2 alerts (one per profile)
     sqs = aws_env["sqs"]
     scrape_msgs = sqs.receive_message(QueueUrl=aws_env["scrape_q"])["Messages"]
+    assert "proxy_url" not in json.loads(scrape_msgs[0]["Body"])
     extract_res = handlers.extract_handler(
         {"Records": [{"messageId": m["MessageId"], "body": m["Body"]} for m in scrape_msgs]},
         None,
@@ -186,7 +189,7 @@ def test_profiles_with_different_companies_fetch_separate_boards(aws_env, monkey
 
     board_calls = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None):
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
         board_calls.append(board_url)
         return []
 
@@ -217,7 +220,7 @@ def test_workday_facets_are_passed_to_fetch(aws_env, monkeypatch):
 
     seen = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None):
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
         seen.append(facets)
         return []
 
@@ -225,6 +228,69 @@ def test_workday_facets_are_passed_to_fetch(aws_env, monkeypatch):
     handlers.discover_handler({}, None)
 
     assert seen == [facets]
+
+
+def test_search_text_is_passed_to_fetch_and_splits_a_shared_board(aws_env, monkeypatch):
+    workday_url = "https://rbc.wd3.myworkdayjobs.com/en-US/RBCGLOBAL1"
+    _add_profile(
+        aws_env,
+        "sid",
+        {"title_keywords": ["data"]},
+        {
+            "workday": [
+                {"name": "RBC", "url": workday_url, "search_text": " engineer "},
+                {"name": "RBC", "url": workday_url},
+            ]
+        },
+    )
+
+    seen = []
+
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+        seen.append(search_text)
+        return []
+
+    monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
+    handlers.discover_handler({}, None)
+
+    # Same URL but different search text means two fetches
+    assert sorted(seen, key=lambda s: s or "") == [None, " engineer "]
+
+
+def test_skip_location_keywords_applies_per_board_in_both_stages(aws_env, monkeypatch):
+    _add_profile(
+        aws_env,
+        "sid",
+        {"title_keywords": ["data"], "location_keywords": ["toronto"]},
+        {
+            "greenhouse": [
+                # Facets already cover location here, so its keywords must not apply
+                {"name": "Acme", "url": ACME_URL, "skip_location_keywords": True},
+                {"name": "Globex", "url": GLOBEX_URL},
+            ]
+        },
+    )
+
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+        return [
+            {
+                "url": f"{board_url}/jobs/1",
+                "title": "Data Engineer",
+                "location": "Vancouver, BC",
+                "workplace_type": None,
+            }
+        ]
+
+    monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
+
+    # Only Acme's posting is queued: Globex still needs a Toronto match
+    assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+
+    msg = aws_env["sqs"].receive_message(QueueUrl=aws_env["scrape_q"])["Messages"][0]
+    body = json.loads(msg["Body"])
+    assert body["url"] == f"{ACME_URL}/jobs/1"
+    # The relaxed copy travels with the message, so Extract skips the location check too
+    assert body["profiles"][0]["location_keywords"] == []
 
 
 def test_discover_skips_inactive_and_broken_profiles(aws_env, monkeypatch):
@@ -237,7 +303,7 @@ def test_discover_skips_inactive_and_broken_profiles(aws_env, monkeypatch):
 
     board_calls = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None):
+    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
         board_calls.append(board_url)
         return []
 
@@ -270,16 +336,153 @@ def test_list_profile_ids_returns_the_folders_under_profiles(aws_env):
     assert sorted(list_profile_ids()) == ["healthcare", "sid"]
 
 
-def test_load_webhook_url_reads_only_active_profiles_with_a_webhook(aws_env):
-    _add_profile(aws_env, "sid", {}, None, webhook="https://discord.test/webhook/sid")
+def test_load_notify_settings_returns_webhook_and_display_name(aws_env):
+    _add_profile(
+        aws_env, "sid", {"profile_name": "Sid - SWE"}, None, webhook="https://discord.test/webhook/sid"
+    )
     _add_profile(aws_env, "off", {}, None, webhook="https://discord.test/webhook/off", active=False)
     _add_profile(aws_env, "nohook", {}, None)
 
-    assert load_webhook_url("sid") == "https://discord.test/webhook/sid"
-    assert load_webhook_url("off") is None  # inactive
-    assert load_webhook_url("nohook") is None  # no webhook set
+    assert load_notify_settings("sid") == ("https://discord.test/webhook/sid", "Sid - SWE")
+    # No profile_name in config.json: the folder name is the label
+    assert load_notify_settings("nohook") == (None, "nohook")  # no webhook set
+    assert load_notify_settings("off") == (None, "off")  # inactive
     with pytest.raises(ClientError):
-        load_webhook_url("ghost")  # no config.json at all
+        load_notify_settings("ghost")  # no config.json at all
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("2026-12-05", "2026-12-05"),
+        ("2026-12-05T08:30:00-05:00", "2026-12-05"),
+        (" 2026-12-05T08:30:00Z", "2026-12-05"),
+        ("December 5, 2026", None),
+        ("", None),
+        (None, None),
+        (1765000000000, None),
+    ],
+)
+def test_format_posted_date(raw, expected):
+    assert format_posted_date(raw) == expected
+
+
+def test_notify_embed_shows_posted_date_and_profile_name(aws_env, monkeypatch):
+    _add_profile(
+        aws_env, "sid", {"profile_name": "Sid - SWE"}, None, webhook="https://discord.test/webhook/sid"
+    )
+    _add_profile(aws_env, "plain", {}, None, webhook="https://discord.test/webhook/plain")
+
+    sent = {}
+    monkeypatch.setattr(
+        handlers.cffi_requests,
+        "post",
+        lambda url, json, timeout=10: sent.__setitem__(url, json) or SimpleNamespace(status_code=204),
+    )
+
+    def record(msg_id, profile_id, **extra):
+        return {
+            "messageId": msg_id,
+            "body": json.dumps({
+                "profile_id": profile_id,
+                "url_hash": "hash-1",
+                "company": "Acme",
+                "title": "Data Engineer",
+                "location": "Toronto, ON",
+                "url": "https://example.com/1",
+                "match_reasons": [],
+                **extra,
+            }),
+        }
+
+    result = handlers.notify_handler(
+        {
+            "Records": [
+                record("m-sid", "sid", posted_date="2026-12-05T08:30:00Z"),
+                record("m-plain", "plain"),  # no date, as for alerts queued before this change
+            ]
+        },
+        None,
+    )
+    assert result == {"batchItemFailures": []}
+
+    sid_embed = sent["https://discord.test/webhook/sid"]["embeds"][0]
+    assert sid_embed["footer"] == {"text": "Profile: Sid - SWE"}
+    assert {"name": "Posted", "value": "2026-12-05", "inline": True} in sid_embed["fields"]
+
+    plain_embed = sent["https://discord.test/webhook/plain"]["embeds"][0]
+    assert plain_embed["footer"] == {"text": "Profile: plain"}
+    assert "Posted" not in [f["name"] for f in plain_embed["fields"]]
+
+
+def test_extract_records_matched_profiles_and_sends_the_posted_date(aws_env, monkeypatch):
+    # sid passes every filter but is in seed mode (recorded, not alerted)
+    _add_profile(
+        aws_env, "sid", {"title_keywords": ["data"], "desc_keywords": ["python"]},
+        _boards(ACME_URL), webhook="https://discord.test/webhook/sid", seed_mode=True,
+    )
+    # family passes the listing filters but not the description filter
+    _add_profile(
+        aws_env, "family", {"title_keywords": ["data"], "desc_keywords": ["cobol"]},
+        _boards(ACME_URL), webhook="https://discord.test/webhook/family",
+    )
+    # pat passes everything and gets an alert
+    _add_profile(
+        aws_env, "pat", {"title_keywords": ["data"], "desc_keywords": ["sql"]},
+        _boards(ACME_URL), webhook="https://discord.test/webhook/pat",
+    )
+    job_url = "https://boards.greenhouse.io/acme/jobs/101"
+
+    monkeypatch.setattr(
+        handlers,
+        "fetch_board_listings",
+        lambda board_url, **_kwargs: [
+            {"url": job_url, "title": "Data Engineer", "location": "Toronto, ON", "workplace_type": None}
+        ],
+    )
+    monkeypatch.setattr(
+        handlers,
+        "extract_job",
+        lambda url, proxy_url=None, deadline=None: {
+            "method": "greenhouse_api",
+            "url": url,
+            "title": "Data Engineer",
+            "location": "Toronto, ON",
+            "posted_date": "2026-12-05T08:30:00Z",
+            "description": "Python and SQL every day.",
+        },
+    )
+
+    assert handlers.discover_handler({}, None)["enqueued"] == 1
+    sqs = aws_env["sqs"]
+    scrape_msg = sqs.receive_message(QueueUrl=aws_env["scrape_q"])["Messages"][0]
+    handlers.extract_handler(
+        {"Records": [{"messageId": scrape_msg["MessageId"], "body": scrape_msg["Body"]}]}, None
+    )
+
+    row = aws_env["ddb"].Table("jobs-test").get_item(
+        Key={"url_hash": hash_url(canonicalize_url(job_url))}
+    )["Item"]
+    assert row["evaluated_profiles"] == {"sid", "family", "pat"}
+    assert row["matched_profiles"] == {"sid", "pat"}
+
+    alerts = sqs.receive_message(QueueUrl=aws_env["discord_q"], MaxNumberOfMessages=10)["Messages"]
+    assert len(alerts) == 1
+    body = json.loads(alerts[0]["Body"])
+    assert body["profile_id"] == "pat"
+    assert body["posted_date"] == "2026-12-05T08:30:00Z"
+
+
+def test_evaluation_without_matches_adds_no_matched_profiles(aws_env):
+    store = DynamoJobStore()
+    url = "https://boards.greenhouse.io/acme/jobs/101"
+    key = {"url_hash": hash_url(canonicalize_url(url))}
+
+    store.record_job_evaluation({"url": url, "title": "Data Engineer"}, "Acme", ["sid"], [])
+
+    row = aws_env["ddb"].Table("jobs-test").get_item(Key=key)["Item"]
+    assert row["evaluated_profiles"] == {"sid"}
+    assert "matched_profiles" not in row
 
 
 def test_notify_fails_messages_when_the_profile_config_is_missing(aws_env, monkeypatch):
@@ -405,7 +608,7 @@ def test_failed_extraction_marks_row_processed_only_on_last_attempt(aws_env, mon
         ],
     )
 
-    def broken_extract(url, proxy_url=None):
+    def broken_extract(url, proxy_url=None, deadline=None):
         raise RuntimeError("blocked")
 
     monkeypatch.setattr(handlers, "extract_job", broken_extract)
@@ -435,6 +638,71 @@ def test_failed_extraction_marks_row_processed_only_on_last_attempt(aws_env, mon
 
     # 4. Discover now skips it instead of re-queuing it every run
     assert handlers.discover_handler({}, None)["enqueued"] == 0
+
+
+def test_extract_handler_passes_a_deadline_from_the_lambda_context(aws_env, monkeypatch):
+    seen = []
+
+    def fake_extract(url, proxy_url=None, deadline=None):
+        seen.append(deadline)
+        raise RuntimeError("stop here, only the deadline argument matters")
+
+    monkeypatch.setattr(handlers, "extract_job", fake_extract)
+    record = {
+        "messageId": "m1",
+        "body": json.dumps(
+            {"company": "Acme", "url": "https://boards.greenhouse.io/acme/jobs/101", "profiles": []}
+        ),
+    }
+    context = SimpleNamespace(get_remaining_time_in_millis=lambda: 100_000)
+
+    before = time.monotonic()
+    handlers.extract_handler({"Records": [record]}, context)
+    handlers.extract_handler({"Records": [record]}, None)
+
+    # 100 s left minus the 10 s safety margin
+    assert 90 <= seen[0] - before < 95
+    # No context (local runs, tests) means no deadline
+    assert seen[1] is None
+
+
+class _ThrottledDynamo:
+    """Stands in for the boto3 resource: every key comes back unprocessed for the first N calls."""
+
+    def __init__(self, table_name, throttled_calls):
+        self.table_name = table_name
+        self.throttled_calls = throttled_calls
+        self.calls = 0
+
+    def batch_get_item(self, RequestItems):
+        self.calls += 1
+        if self.calls <= self.throttled_calls:
+            return {"Responses": {}, "UnprocessedKeys": RequestItems}
+        return {"Responses": {self.table_name: [{"url_hash": "h1"}]}, "UnprocessedKeys": {}}
+
+
+def test_batch_get_backs_off_between_retries_then_succeeds(aws_env, monkeypatch):
+    store = DynamoJobStore()
+    store.dynamodb = _ThrottledDynamo("jobs-test", throttled_calls=2)
+    sleeps = []
+    monkeypatch.setattr(db, "time", SimpleNamespace(sleep=sleeps.append))
+
+    assert store._batch_get_jobs(["h1"], "url_hash") == [{"url_hash": "h1"}]
+
+    assert store.dynamodb.calls == 3
+    assert len(sleeps) == 2
+    assert all(0 < s <= db.BATCH_GET_BACKOFF_CAP_SECONDS for s in sleeps)
+
+
+def test_batch_get_raises_after_the_retry_cap(aws_env, monkeypatch):
+    store = DynamoJobStore()
+    store.dynamodb = _ThrottledDynamo("jobs-test", throttled_calls=99)
+    monkeypatch.setattr(db, "time", SimpleNamespace(sleep=lambda _seconds: None))
+
+    with pytest.raises(RuntimeError, match="unprocessed"):
+        store._batch_get_jobs(["h1"], "url_hash")
+
+    assert store.dynamodb.calls == db.BATCH_GET_MAX_ATTEMPTS
 
 
 def test_evaluation_never_reactivates_an_inactive_row(aws_env):

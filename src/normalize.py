@@ -12,10 +12,14 @@ def fetch_board_listings(
     max_pages: int = 5,
     proxy_url: str | None = None,
     facets: dict[str, list[str]] | None = None,
+    search_text: str | None = None,
 ) -> list[dict[str, str | None]]:
     """
     Fetch raw job listings (url, title, location, workplace_type) once per board.
-    facets: Workday appliedFacets, e.g. {"Country": ["<id>"]}. Ignored for other ATSs.
+    Workday only (both ignored for other ATSs), so Workday filters before we do:
+    facets: appliedFacets keyed by the URL parameter name, with a list of ids,
+        e.g. {"locations": ["aea8255cf45601177996966c5aa70000"]}.
+    search_text: Workday's own free-text search box.
     """
     parsed = urlparse(board_url)
     host = parsed.netloc.lower()
@@ -78,7 +82,12 @@ def fetch_board_listings(
                 resp = client.request_with_backoff(
                     "POST",
                     api_url,
-                    json={"appliedFacets": facets or {}, "limit": 20, "offset": offset, "searchText": ""},
+                    json={
+                        "appliedFacets": facets or {},
+                        "limit": 20,
+                        "offset": offset,
+                        "searchText": (search_text or "").strip(),
+                    },
                     headers={"Content-Type": "application/json", "Accept": "application/json"},
                 )
                 if resp.status_code != 200:

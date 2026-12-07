@@ -259,8 +259,13 @@ def extract_direct_stealth(url: str, client: StealthClient) -> dict[str, Any] | 
     return None
 
 
-def extract_job(url: str, proxy_url: str | None = None) -> dict[str, Any]:
-    with StealthClient(proxy_url=proxy_url) as client:
+def extract_job(
+    url: str,
+    proxy_url: str | None = None,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    """deadline is an absolute time.monotonic() value; HTTP work raises TimeoutError past it."""
+    with StealthClient(proxy_url=proxy_url, deadline=deadline) as client:
         backend = extract_backend_api(url, client)
         if backend:
             return backend

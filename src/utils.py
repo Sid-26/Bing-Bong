@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import hashlib
+import re
 
 
 TRACKING_PARAMS = {
@@ -18,6 +19,12 @@ TRACKING_PARAMS = {
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def format_posted_date(raw: object) -> str | None:
+    """YYYY-MM-DD from an ISO date or datetime string; None when absent or in another format."""
+    match = re.match(r"\s*(\d{4}-\d{2}-\d{2})", raw) if isinstance(raw, str) else None
+    return match.group(1) if match else None
 
 
 def canonicalize_url(url: str) -> str:
