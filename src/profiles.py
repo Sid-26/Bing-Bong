@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from typing import Any
 
 import boto3
 
+logger = logging.getLogger(__name__)
+
+# Each profile is a folder in the config bucket:
+#   profiles/<profile_id>/config.json     search settings plus discord_webhook_url,
+#                                         active (default true) and seed_mode (default false)
+#   profiles/<profile_id>/companies.json  boards to scrape, grouped by ATS
 PROFILES_PREFIX = "profiles/"
 
 
@@ -19,14 +26,26 @@ def _flatten_companies(raw: dict[str, list[dict[str, Any]]]) -> list[dict[str, A
     return [{**entry, "ats": ats} for ats, entries in raw.items() for entry in entries]
 
 
+def list_profile_ids() -> list[str]:
+    """Profile ids are the folders directly under profiles/ in the config bucket."""
+    bucket = os.environ["CONFIG_BUCKET"]
+    paginator = boto3.client("s3").get_paginator("list_objects_v2")
+    ids: list[str] = []
+    for page in paginator.paginate(Bucket=bucket, Prefix=PROFILES_PREFIX, Delimiter="/"):
+        for folder in page.get("CommonPrefixes", []):
+            ids.append(folder["Prefix"][len(PROFILES_PREFIX) :].rstrip("/"))
+    return ids
+
+
 def load_profile_config(profile_id: str) -> dict[str, Any]:
     """
-    Read one profile's search settings from s3://$CONFIG_BUCKET/profiles/<profile_id>/.
+    Read one profile's settings from s3://$CONFIG_BUCKET/profiles/<profile_id>/.
 
-    config.json holds title_keywords, seniority_flags, location_keywords and
-    desc_keywords. companies.json holds the boards to scrape, grouped by ATS.
-    Returns the config plus a flat "companies" list. Raises if either file is
-    missing or invalid; the caller decides whether to skip the profile.
+    config.json holds title_keywords, seniority_flags, location_keywords,
+    desc_keywords, discord_webhook_url, active and seed_mode. companies.json holds
+    the boards to scrape, grouped by ATS. Returns the config plus the folder name
+    as "profile_id" and a flat "companies" list. Raises if either file is missing
+    or invalid; the caller decides whether to skip the profile.
     """
     bucket = os.environ["CONFIG_BUCKET"]
     s3 = boto3.client("s3")
@@ -34,4 +53,39 @@ def load_profile_config(profile_id: str) -> dict[str, Any]:
 
     config = _get_json(s3, bucket, f"{prefix}config.json")
     raw_companies = _get_json(s3, bucket, f"{prefix}companies.json")
-    return {**config, "companies": _flatten_companies(raw_companies)}
+    return {
+        **config,
+        "profile_id": profile_id,
+        "companies": _flatten_companies(raw_companies),
+    }
+
+
+def load_active_profiles() -> list[dict[str, Any]]:
+    """
+    Every profile folder whose config.json does not set "active": false. A profile
+    with missing or invalid files is skipped and logged so one bad profile cannot
+    stop the others.
+    """
+    profiles: list[dict[str, Any]] = []
+    for profile_id in list_profile_ids():
+        try:
+            profile = load_profile_config(profile_id)
+        except Exception as exc:
+            logger.exception("Skipping profile %s: bad or missing S3 config: %s", profile_id, exc)
+            continue
+        if profile.get("active", True):
+            profiles.append(profile)
+    return profiles
+
+
+def load_webhook_url(profile_id: str) -> str | None:
+    """
+    Discord webhook for one profile, read from its config.json only. Returns None
+    when the profile is inactive or has no webhook set. Raises if config.json is
+    missing or unreadable.
+    """
+    bucket = os.environ["CONFIG_BUCKET"]
+    config = _get_json(boto3.client("s3"), bucket, f"{PROFILES_PREFIX}{profile_id}/config.json")
+    if not config.get("active", True):
+        return None
+    return config.get("discord_webhook_url") or None

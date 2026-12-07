@@ -1,45 +1,41 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from utils import utc_now, canonicalize_url, hash_url, content_hash
 
 import boto3
+from boto3.dynamodb.conditions import Attr
+from botocore.exceptions import ClientError
+
+# is_active is the "processed" flag on a job row:
+#   True  = waiting for the cron job
+#   False = processed (by the cron, whether it succeeded or failed) or extraction failed
+# It never goes back to True. The cleanup job deletes False rows once they are old enough.
 
 
 class DynamoJobStore:
-    def __init__(
-        self,
-        table_name: str | None = None,
-        profiles_table_name: str | None = None,
-    ) -> None:
+    def __init__(self, table_name: str | None = None) -> None:
         self.table_name = table_name or os.environ["JOBS_TABLE_NAME"]
-        self.profiles_table_name = profiles_table_name or os.environ.get("PROFILES_TABLE_NAME")
         self.dynamodb = boto3.resource("dynamodb")
         self.table = self.dynamodb.Table(self.table_name)
 
-    def load_active_profiles(self) -> list[dict[str, Any]]:
-        """Read all enabled user profiles from ProfilesTable."""
-        if not self.profiles_table_name:
-            raise RuntimeError("PROFILES_TABLE_NAME is not configured")
-
-        profiles_table = self.dynamodb.Table(self.profiles_table_name)
+    def _batch_get_jobs(self, url_hashes: list[str], projection: str) -> list[dict[str, Any]]:
+        """BatchGetItem on the jobs table in chunks of 100, retrying unprocessed keys."""
         items: list[dict[str, Any]] = []
-        resp = profiles_table.scan()
-        items.extend(resp.get("Items", []))
-
-        while "LastEvaluatedKey" in resp:
-            resp = profiles_table.scan(ExclusiveStartKey=resp["LastEvaluatedKey"])
-            items.extend(resp.get("Items", []))
-
-        return [p for p in items if p.get("active", True)]
-
-    def get_profile_webhooks(self) -> dict[str, str]:
-        return {
-            p["profile_id"]: p["discord_webhook_url"]
-            for p in self.load_active_profiles()
-            if p.get("discord_webhook_url")
-        }
+        for i in range(0, len(url_hashes), 100):
+            request_items = {
+                self.table_name: {
+                    "Keys": [{"url_hash": h} for h in url_hashes[i : i + 100]],
+                    "ProjectionExpression": projection,
+                }
+            }
+            while request_items:
+                resp = self.dynamodb.batch_get_item(RequestItems=request_items)
+                items.extend(resp.get("Responses", {}).get(self.table_name, []))
+                request_items = resp.get("UnprocessedKeys") or {}
+        return items
 
     def filter_pending_urls(
         self,
@@ -48,8 +44,9 @@ class DynamoJobStore:
     ) -> dict[str, list[str]]:
         """
         Input: {job_url: [profile_ids whose Stage 1 filters matched]}.
-        Updates last_seen_at on known URLs and returns only
+        Optionally refreshes last_seen_at on known URLs and returns only
         {job_url: [profile_ids not yet evaluated for this URL]}.
+        Rows marked inactive (is_active = False) are skipped entirely.
         """
         if not url_to_profiles:
             return {}
@@ -60,34 +57,31 @@ class DynamoJobStore:
 
         evaluated_map: dict[str, set[str]] = {}
         existing_hashes: set[str] = set()
-        hashes = list(hash_to_url.keys())
+        inactive_hashes: set[str] = set()
 
-        for i in range(0, len(hashes), 100):
-            request_items = {
-                self.table_name: {
-                    "Keys": [{"url_hash": h} for h in hashes[i : i + 100]],
-                    "ProjectionExpression": "url_hash, evaluated_profiles",
-                }
-            }
-            while request_items:
-                resp = self.dynamodb.batch_get_item(RequestItems=request_items)
-                for item in resp.get("Responses", {}).get(self.table_name, []):
-                    u_hash = item["url_hash"]
-                    existing_hashes.add(u_hash)
-                    evaluated_map[u_hash] = set(item.get("evaluated_profiles") or [])
-                request_items = resp.get("UnprocessedKeys") or {}
+        for item in self._batch_get_jobs(
+            list(hash_to_url.keys()), "url_hash, evaluated_profiles, is_active"
+        ):
+            u_hash = item["url_hash"]
+            existing_hashes.add(u_hash)
+            evaluated_map[u_hash] = set(item.get("evaluated_profiles") or [])
+            if item.get("is_active") is False:
+                inactive_hashes.add(u_hash)
 
         if touch_existing and existing_hashes:
             now = utc_now()
             for u_hash in existing_hashes:
+                # Only last_seen_at: is_active is never set back to True here
                 self.table.update_item(
                     Key={"url_hash": u_hash},
-                    UpdateExpression="SET last_seen_at = :ts, is_active = :active",
-                    ExpressionAttributeValues={":ts": now, ":active": True},
+                    UpdateExpression="SET last_seen_at = :ts",
+                    ExpressionAttributeValues={":ts": now},
                 )
 
         pending: dict[str, list[str]] = {}
         for u_hash, orig_url in hash_to_url.items():
+            if u_hash in inactive_hashes:
+                continue
             already_done = evaluated_map.get(u_hash, set())
             todo = [pid for pid in url_to_profiles[orig_url] if pid not in already_done]
             if todo:
@@ -104,6 +98,8 @@ class DynamoJobStore:
         """
         Persist lightweight metadata only (under 1 KB) and merge newly evaluated
         profile_ids into the evaluated_profiles set. Raw description is not stored.
+        is_active is set to True only when the row is created; a row that is already
+        marked inactive stays inactive.
         """
         now = utc_now()
         canon = canonicalize_url(job["url"])
@@ -114,7 +110,7 @@ class DynamoJobStore:
             "SET canonical_url = :url, company = :co, extract_method = :method, "
             "req_id = :req_id, title = :title, #loc = :loc, workplace_type = :wp, "
             "employment_type = :emp, posted_date = :posted, content_hash = :chash, "
-            "last_seen_at = :now, is_active = :active, "
+            "last_seen_at = :now, is_active = if_not_exists(is_active, :active), "
             "first_seen_at = if_not_exists(first_seen_at, :now)"
         )
         expr_values: dict[str, Any] = {
@@ -145,6 +141,32 @@ class DynamoJobStore:
         )
         return u_hash
 
+    def record_extract_failure(self, url: str) -> None:
+        """
+        Mark a posting whose extraction failed on its last attempt as processed
+        (is_active = False), so Discover never retries it and the cron skips it.
+        first_seen_at is stamped so the cleanup job's age rule applies to it. A new
+        row holds only url_hash, canonical_url, is_active and first_seen_at (no
+        company, so it stays out of the company index).
+        """
+        canon = canonicalize_url(url)
+        self.table.update_item(
+            Key={"url_hash": hash_url(canon)},
+            UpdateExpression=(
+                "SET is_active = :inactive, "
+                "canonical_url = if_not_exists(canonical_url, :url), "
+                "first_seen_at = if_not_exists(first_seen_at, :now)"
+            ),
+            ExpressionAttributeValues={":inactive": False, ":url": canon, ":now": utc_now()},
+        )
+
+    def get_notified_profiles(self, url_hashes: set[str] | list[str]) -> dict[str, set[str]]:
+        """{url_hash: {profile_ids already notified}} for the given postings."""
+        notified: dict[str, set[str]] = {}
+        for item in self._batch_get_jobs(list(set(url_hashes)), "url_hash, notified_profiles"):
+            notified[item["url_hash"]] = set(item.get("notified_profiles") or [])
+        return notified
+
     def mark_profile_notified(self, url_hashes: list[str], profile_id: str) -> None:
         """Record which profile has been notified after Discord returns HTTP 200/204."""
         now = utc_now()
@@ -157,3 +179,36 @@ class DynamoJobStore:
                     ":pid": {profile_id},
                 },
             )
+
+    def delete_inactive_older_than(self, days: int, max_deletes: int | None = None) -> int:
+        """
+        Delete rows marked inactive (is_active = False) whose first_seen_at is more
+        than `days` days ago. Each delete re-checks is_active = False. Stops after
+        max_deletes rows so one run stays within the table's write capacity; the next
+        run picks up the rest. Returns the number deleted.
+        """
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        scan_kwargs: dict[str, Any] = {
+            "FilterExpression": Attr("is_active").eq(False) & Attr("first_seen_at").lt(cutoff),
+            "ProjectionExpression": "url_hash",
+        }
+        deleted = 0
+
+        while True:
+            resp = self.table.scan(**scan_kwargs)
+            for item in resp.get("Items", []):
+                if max_deletes is not None and deleted >= max_deletes:
+                    return deleted
+                try:
+                    self.table.delete_item(
+                        Key={"url_hash": item["url_hash"]},
+                        ConditionExpression=Attr("is_active").eq(False),
+                    )
+                    deleted += 1
+                except ClientError as exc:
+                    if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                        raise
+
+            if "LastEvaluatedKey" not in resp:
+                return deleted
+            scan_kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]

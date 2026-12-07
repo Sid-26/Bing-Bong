@@ -14,7 +14,7 @@ from db import DynamoJobStore
 from extract import extract_job
 from filters import find_keyword_hits, matches_location, matches_title
 from normalize import fetch_board_listings
-from profiles import load_profile_config
+from profiles import load_active_profiles, load_webhook_url
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -28,30 +28,10 @@ def _get_store() -> DynamoJobStore:
     return DynamoJobStore()
 
 
-def _load_profiles(store: DynamoJobStore) -> list[dict[str, Any]]:
-    """
-    Active profiles from DynamoDB (webhook, active, seed_mode) merged with their
-    S3 search settings (keywords, locations, titles, boards). Dynamo fields win on
-    conflicts. A profile with missing or invalid S3 files is skipped and logged so
-    one bad profile cannot stop the others.
-    """
-    profiles: list[dict[str, Any]] = []
-    for row in store.load_active_profiles():
-        try:
-            config = load_profile_config(row["profile_id"])
-        except Exception as exc:
-            logger.exception(
-                "Skipping profile %s: bad or missing S3 config: %s", row["profile_id"], exc
-            )
-            continue
-        profiles.append({**config, **row})
-    return profiles
-
-
 def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     """
-    Triggered by EventBridge Scheduler (active profiles from DynamoDB, their search
-    settings and boards from S3) or by a local/console test event supporting
+    Triggered by EventBridge Scheduler (active profiles, their search settings and
+    boards all read from S3) or by a local/console test event supporting
     optional overrides:
     {"profiles": [...], "companies": ["RBC", "Bell"], "max_pages": 2, "seed_mode": true}
     Each profile in "profiles" must carry its own "companies" list of board entries.
@@ -62,7 +42,7 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     max_delay = int(os.environ.get("SQS_MAX_DELAY_SECONDS", "90"))
     default_max_pages = int(os.environ.get("DEFAULT_MAX_PAGES", "2"))
 
-    profiles = event.get("profiles") or _load_profiles(store)
+    profiles = event.get("profiles") or load_active_profiles()
     only_companies = {n.strip().lower() for n in (event.get("companies") or [])}
 
     # Group watching profiles by board URL so shared boards are fetched once
@@ -240,6 +220,19 @@ def extract_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         except Exception as exc:
             logger.exception("Extraction failed for record %s: %s", record["messageId"], exc)
             failures.append({"itemIdentifier": record["messageId"]})
+            # On the last delivery attempt mark the posting processed (is_active = False)
+            # so it is never retried. Earlier attempts are simply retried by SQS.
+            max_receives = int(os.environ.get("SCRAPE_MAX_RECEIVE_COUNT", "3"))
+            receive_count = int(record.get("attributes", {}).get("ApproximateReceiveCount", 1))
+            if receive_count >= max_receives:
+                try:
+                    store.record_extract_failure(json.loads(record["body"])["url"])
+                except Exception as rec_exc:
+                    logger.exception(
+                        "Could not record extract failure for record %s: %s",
+                        record["messageId"],
+                        rec_exc,
+                    )
 
     return {"batchItemFailures": failures}
 
@@ -251,19 +244,40 @@ def notify_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
         return {"batchItemFailures": []}
 
     store = _get_store()
-    webhooks = store.get_profile_webhooks()
     grouped: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
 
     for r in records:
         body = json.loads(r["body"])
         grouped[body["profile_id"]].append((r["messageId"], body))
 
+    # One lookup for the whole batch: which (posting, profile) alerts already went out
+    all_hashes = {body["url_hash"] for entries in grouped.values() for _, body in entries}
+    notified = store.get_notified_profiles(all_hashes)
+
     failures = []
     for profile_id, entries in grouped.items():
-        webhook_url = webhooks.get(profile_id)
-        if not webhook_url:
-            logger.warning("No webhook configured for profile %s", profile_id)
+        try:
+            webhook_url = load_webhook_url(profile_id)
+        except Exception as exc:
+            # Missing or unreadable config may be temporary: fail these messages so SQS retries
+            logger.exception("Could not read config for profile %s: %s", profile_id, exc)
+            failures.extend({"itemIdentifier": msg_id} for msg_id, _ in entries)
             continue
+        if not webhook_url:
+            logger.warning("No webhook for profile %s (inactive or not set)", profile_id)
+            continue
+
+        # Drop alerts already sent (SQS can redeliver) and repeats within this batch.
+        # Skipped messages are acknowledged without posting.
+        seen: set[str] = set()
+        fresh: list[tuple[str, dict[str, Any]]] = []
+        for msg_id, item in entries:
+            url_hash = item["url_hash"]
+            if profile_id in notified.get(url_hash, set()) or url_hash in seen:
+                continue
+            seen.add(url_hash)
+            fresh.append((msg_id, item))
+        entries = fresh
 
         for i in range(0, len(entries), 10):
             batch = entries[i : i + 10]
@@ -302,3 +316,18 @@ def notify_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 logger.exception("Failed to mark notified for %s: %s", profile_id, exc)
 
     return {"batchItemFailures": failures}
+
+
+def cleanup_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
+    """
+    Triggered daily by EventBridge Scheduler. Deletes rows marked inactive
+    (is_active = False) once they were first seen more than DELETE_AFTER_DAYS ago.
+    Rows still waiting for the cron job (is_active = True) are never deleted.
+    """
+    store = _get_store()
+    days = int(os.environ.get("DELETE_AFTER_DAYS", "14"))
+    max_deletes = int(os.environ.get("CLEANUP_MAX_DELETES", "500"))
+
+    deleted = store.delete_inactive_older_than(days, max_deletes=max_deletes)
+    logger.info("Cleanup deleted %d inactive rows first seen over %d days ago", deleted, days)
+    return {"deleted": deleted}
