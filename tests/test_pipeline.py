@@ -4,11 +4,12 @@ from types import SimpleNamespace
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 import handlers
 from db import DynamoJobStore
-from profiles import load_profile_config
+from profiles import list_profile_ids, load_profile_config, load_webhook_url
 from utils import canonicalize_url, hash_url
 
 BUCKET = "job-scraper-config-test"
@@ -18,7 +19,7 @@ GLOBEX_URL = "https://boards.greenhouse.io/globex"
 
 @pytest.fixture
 def aws_env(monkeypatch):
-    """In-memory DynamoDB tables, S3 config bucket and SQS queues via moto."""
+    """In-memory DynamoDB jobs table, S3 config bucket and SQS queues via moto."""
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
@@ -32,12 +33,6 @@ def aws_env(monkeypatch):
             AttributeDefinitions=[{"AttributeName": "url_hash", "AttributeType": "S"}],
             BillingMode="PAY_PER_REQUEST",
         )
-        profiles_table = ddb.create_table(
-            TableName="profiles-test",
-            KeySchema=[{"AttributeName": "profile_id", "KeyType": "HASH"}],
-            AttributeDefinitions=[{"AttributeName": "profile_id", "AttributeType": "S"}],
-            BillingMode="PAY_PER_REQUEST",
-        )
 
         s3 = boto3.client("s3", region_name="us-east-1")
         s3.create_bucket(Bucket=BUCKET)
@@ -47,7 +42,6 @@ def aws_env(monkeypatch):
         discord_q = sqs.create_queue(QueueName="discord-test")["QueueUrl"]
 
         monkeypatch.setenv("JOBS_TABLE_NAME", "jobs-test")
-        monkeypatch.setenv("PROFILES_TABLE_NAME", "profiles-test")
         monkeypatch.setenv("CONFIG_BUCKET", BUCKET)
         monkeypatch.setenv("SCRAPE_QUEUE_URL", scrape_q)
         monkeypatch.setenv("DISCORD_QUEUE_URL", discord_q)
@@ -55,7 +49,6 @@ def aws_env(monkeypatch):
 
         yield {
             "ddb": ddb,
-            "profiles_table": profiles_table,
             "s3": s3,
             "sqs": sqs,
             "scrape_q": scrape_q,
@@ -75,14 +68,11 @@ def _boards(*urls):
 
 
 def _add_profile(env, profile_id, search_config, boards, *, webhook=None, active=True, seed_mode=False):
-    """Roster row in DynamoDB; search settings and boards in S3 (None = leave file out)."""
-    item = {"profile_id": profile_id, "active": active, "seed_mode": seed_mode}
+    """A profile is a folder in S3: config.json (search settings, webhook, flags) and companies.json."""
+    config = {**search_config, "active": active, "seed_mode": seed_mode}
     if webhook:
-        item["discord_webhook_url"] = webhook
-    env["profiles_table"].put_item(Item=item)
-
-    if search_config is not None:
-        _put_json(env["s3"], f"profiles/{profile_id}/config.json", search_config)
+        config["discord_webhook_url"] = webhook
+    _put_json(env["s3"], f"profiles/{profile_id}/config.json", config)
     if boards is not None:
         _put_json(env["s3"], f"profiles/{profile_id}/companies.json", boards)
 
@@ -168,7 +158,7 @@ def test_shared_board_dedupes_and_fans_out_to_both_profiles(aws_env, monkeypatch
     # 3. Re-running discover skips job 101 because both profiles are in evaluated_profiles
     assert handlers.discover_handler({}, None)["enqueued"] == 0
 
-    # 4. Notify routes each profile to its own Discord webhook (read from DynamoDB)
+    # 4. Notify routes each profile to its own Discord webhook (read from its config.json)
     posted_urls = []
     monkeypatch.setattr(
         handlers.cffi_requests,
@@ -238,12 +228,11 @@ def test_workday_facets_are_passed_to_fetch(aws_env, monkeypatch):
 
 
 def test_discover_skips_inactive_and_broken_profiles(aws_env, monkeypatch):
-    # ok: valid roster row + valid S3 files
+    # ok: valid config.json and companies.json
     _add_profile(aws_env, "ok", {"title_keywords": ["data"]}, _boards(ACME_URL))
-    # off: inactive in DynamoDB, so never scraped even though its S3 files are fine
+    # off: "active": false in its config.json, so never scraped even though its files are fine
     _add_profile(aws_env, "off", {"title_keywords": ["data"]}, _boards(GLOBEX_URL), active=False)
-    # broken: active in DynamoDB but its config.json is invalid JSON
-    _add_profile(aws_env, "broken", None, None)
+    # broken: its config.json is invalid JSON
     aws_env["s3"].put_object(Bucket=BUCKET, Key="profiles/broken/config.json", Body=b"{not json")
 
     board_calls = []
@@ -266,8 +255,55 @@ def test_load_profile_config_returns_search_settings_and_flat_companies(aws_env)
 
     cfg = load_profile_config("sid")
 
+    assert cfg["profile_id"] == "sid"
     assert cfg["title_keywords"] == ["data"]
     assert cfg["companies"] == [{"name": "Acme", "url": ACME_URL, "ats": "greenhouse"}]
+
+
+def test_list_profile_ids_returns_the_folders_under_profiles(aws_env):
+    _add_profile(aws_env, "sid", {}, _boards(ACME_URL))
+    _add_profile(aws_env, "healthcare", {}, _boards(GLOBEX_URL))
+    # Files that are not profile folders are ignored
+    aws_env["s3"].put_object(Bucket=BUCKET, Key="profiles/README.txt", Body=b"hi")
+    aws_env["s3"].put_object(Bucket=BUCKET, Key="other/config.json", Body=b"{}")
+
+    assert sorted(list_profile_ids()) == ["healthcare", "sid"]
+
+
+def test_load_webhook_url_reads_only_active_profiles_with_a_webhook(aws_env):
+    _add_profile(aws_env, "sid", {}, None, webhook="https://discord.test/webhook/sid")
+    _add_profile(aws_env, "off", {}, None, webhook="https://discord.test/webhook/off", active=False)
+    _add_profile(aws_env, "nohook", {}, None)
+
+    assert load_webhook_url("sid") == "https://discord.test/webhook/sid"
+    assert load_webhook_url("off") is None  # inactive
+    assert load_webhook_url("nohook") is None  # no webhook set
+    with pytest.raises(ClientError):
+        load_webhook_url("ghost")  # no config.json at all
+
+
+def test_notify_fails_messages_when_the_profile_config_is_missing(aws_env, monkeypatch):
+    monkeypatch.setattr(
+        handlers.cffi_requests,
+        "post",
+        lambda url, json, timeout=10: pytest.fail("nothing should be posted"),
+    )
+    record = {
+        "messageId": "msg-ghost",
+        "body": json.dumps({
+            "profile_id": "ghost",
+            "url_hash": "hash-1",
+            "company": "Acme",
+            "title": "Data Engineer",
+            "location": "Toronto, ON",
+            "url": "https://example.com/1",
+            "match_reasons": [],
+        }),
+    }
+
+    # Retried by SQS instead of silently dropped, in case the config read was transient
+    result = handlers.notify_handler({"Records": [record]}, None)
+    assert result == {"batchItemFailures": [{"itemIdentifier": "msg-ghost"}]}
 
 
 def test_notify_returns_only_failed_profile_for_retry(aws_env, monkeypatch):
@@ -429,15 +465,18 @@ def test_touch_existing_refreshes_last_seen_but_never_sets_is_active(aws_env):
     key = {"url_hash": hash_url(canonicalize_url(url))}
 
     store.record_job_evaluation({"url": url, "title": "Data Engineer"}, "Acme", ["sid"])
+    # Fixed old timestamp so the assertion does not depend on the clock ticking
+    old = "2000-01-01T00:00:00+00:00"
     jobs.update_item(
-        Key=key, UpdateExpression="SET is_active = :f", ExpressionAttributeValues={":f": False}
+        Key=key,
+        UpdateExpression="SET is_active = :f, last_seen_at = :old",
+        ExpressionAttributeValues={":f": False, ":old": old},
     )
-    before = jobs.get_item(Key=key)["Item"]["last_seen_at"]
 
     store.filter_pending_urls({url: ["sid"]}, touch_existing=True)
 
     row = jobs.get_item(Key=key)["Item"]
-    assert row["last_seen_at"] > before
+    assert row["last_seen_at"] > old
     assert row["is_active"] is False
 
 
