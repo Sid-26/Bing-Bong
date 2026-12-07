@@ -5,21 +5,19 @@ import logging
 import os
 import random
 from collections import defaultdict
-from pathlib import Path
 from typing import Any
 
 import boto3
 from curl_cffi import requests as cffi_requests
 
-from data import DynamoJobStore
+from db import DynamoJobStore
 from extract import extract_job
 from filters import find_keyword_hits, matches_location, matches_title
 from normalize import fetch_board_listings
+from profiles import load_profile_config
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
-
-COMPANIES_PATH = Path(__file__).with_name("companies.json")
 
 
 def _get_sqs() -> Any:
@@ -30,22 +28,33 @@ def _get_store() -> DynamoJobStore:
     return DynamoJobStore()
 
 
-def _load_companies() -> dict[str, dict[str, Any]]:
-    """Flatten ATS-grouped companies.json into {lowercase_name: company_config}."""
-    raw = json.loads(COMPANIES_PATH.read_text(encoding="utf-8"))
-    registry: dict[str, dict[str, Any]] = {}
-    for ats, entries in raw.items():
-        for entry in entries:
-            key = entry["name"].strip().lower()
-            registry[key] = {**entry, "ats": ats}
-    return registry
+def _load_profiles(store: DynamoJobStore) -> list[dict[str, Any]]:
+    """
+    Active profiles from DynamoDB (webhook, active, seed_mode) merged with their
+    S3 search settings (keywords, locations, titles, boards). Dynamo fields win on
+    conflicts. A profile with missing or invalid S3 files is skipped and logged so
+    one bad profile cannot stop the others.
+    """
+    profiles: list[dict[str, Any]] = []
+    for row in store.load_active_profiles():
+        try:
+            config = load_profile_config(row["profile_id"])
+        except Exception as exc:
+            logger.exception(
+                "Skipping profile %s: bad or missing S3 config: %s", row["profile_id"], exc
+            )
+            continue
+        profiles.append({**config, **row})
+    return profiles
 
 
 def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     """
-    Triggered by EventBridge Scheduler (reads active profiles from DynamoDB)
-    or by a local/console test event supporting optional overrides:
+    Triggered by EventBridge Scheduler (active profiles from DynamoDB, their search
+    settings and boards from S3) or by a local/console test event supporting
+    optional overrides:
     {"profiles": [...], "companies": ["RBC", "Bell"], "max_pages": 2, "seed_mode": true}
+    Each profile in "profiles" must carry its own "companies" list of board entries.
     """
     sqs = _get_sqs()
     store = _get_store()
@@ -53,69 +62,53 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     max_delay = int(os.environ.get("SQS_MAX_DELAY_SECONDS", "90"))
     default_max_pages = int(os.environ.get("DEFAULT_MAX_PAGES", "2"))
 
-    profiles = event.get("profiles") or store.load_active_profiles()
-    registry = _load_companies()
+    profiles = event.get("profiles") or _load_profiles(store)
     only_companies = {n.strip().lower() for n in (event.get("companies") or [])}
 
-    # Group watching profiles by company so shared boards are fetched once
+    # Group watching profiles by board URL so shared boards are fetched once
     company_groups: dict[str, dict[str, Any]] = {}
     for prof in profiles:
-        requested = prof.get("companies") or ["*"]
-        if "*" in requested:
-            selected_keys = list(registry.keys())
-        else:
-            selected_keys = [
-                name.strip().lower()
-                for name in requested
-                if name.strip().lower() in registry
-            ]
-
-        if only_companies:
-            selected_keys = [k for k in selected_keys if k in only_companies]
-
-        overrides = {
-            k.strip().lower(): v
-            for k, v in (prof.get("company_overrides") or {}).items()
+        seed_mode = (
+            bool(event["seed_mode"])
+            if "seed_mode" in event
+            else bool(prof.get("seed_mode", False))
+        )
+        watcher = {
+            "profile_id": prof["profile_id"],
+            "title_keywords": prof.get("title_keywords", []),
+            "seniority_flags": prof.get("seniority_flags", []),
+            "location_keywords": prof.get("location_keywords", []),
+            "desc_keywords": prof.get("desc_keywords", []),
+            "seed_mode": seed_mode,
         }
 
-        for key in selected_keys:
-            comp = dict(registry[key])
-            ov = overrides.get(key, {})
+        for entry in prof.get("companies", []):
+            if not entry.get("name") or not entry.get("url"):
+                logger.warning(
+                    "Skipping company entry without name/url for profile %s: %s",
+                    prof["profile_id"],
+                    entry,
+                )
+                continue
+            if only_companies and entry["name"].strip().lower() not in only_companies:
+                continue
 
-            # Determine pages to fetch (event override > company config > env default)
-            target_pages = int(
-                event.get("max_pages")
-                or ov.get("max_pages")
-                or comp.get("max_pages")
-                or default_max_pages
+            comp = dict(entry)
+            # Pages to fetch (event override > company config > env default)
+            comp["max_pages"] = int(
+                event.get("max_pages") or comp.get("max_pages") or default_max_pages
             )
-            comp["max_pages"] = target_pages
 
-            group = company_groups.setdefault(
-                key,
-                {"company": comp, "watchers": []},
+            key = json.dumps(
+                [comp["url"].strip().lower(), comp.get("facets") or {}],
+                sort_keys=True,
             )
+            group = company_groups.setdefault(key, {"company": comp, "watchers": []})
             group["company"]["max_pages"] = max(
                 int(group["company"]["max_pages"]),
-                target_pages,
+                comp["max_pages"],
             )
-
-            seed_mode = (
-                bool(event["seed_mode"])
-                if "seed_mode" in event
-                else bool(ov.get("seed_mode", prof.get("seed_mode", False)))
-            )
-
-            group["watchers"].append(
-                {
-                    "profile_id": prof["profile_id"],
-                    "title_keywords": ov.get("title_keywords", prof.get("title_keywords", [])),
-                    "seniority_flags": ov.get("seniority_flags", prof.get("seniority_flags", [])),
-                    "location_keywords": ov.get("location_keywords", prof.get("location_keywords", [])),
-                    "desc_keywords": ov.get("desc_keywords", prof.get("desc_keywords", [])),
-                    "seed_mode": seed_mode,
-                }
-            )
+            group["watchers"].append(watcher)
 
     enqueued = 0
     errors: list[str] = []
@@ -123,7 +116,12 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     for group in company_groups.values():
         comp = group["company"]
         try:
-            listings = fetch_board_listings(comp)
+            listings = fetch_board_listings(
+                comp["url"],
+                max_pages=comp["max_pages"],
+                proxy_url=comp.get("proxy_url"),
+                facets=comp.get("facets"),
+            )
         except Exception as exc:
             logger.exception("Board discovery failed for %s: %s", comp["name"], exc)
             errors.append(f"{comp['name']}: {exc}")
@@ -297,6 +295,10 @@ def notify_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
                 failures.extend({"itemIdentifier": msg_id} for msg_id, _ in batch)
                 continue
 
-            store.mark_profile_notified([item["url_hash"] for _, item in batch], profile_id)
+            try:
+                store.mark_profile_notified([item["url_hash"] for _, item in batch], profile_id)
+            except Exception as exc:
+                # Discord already received these; failing the SQS messages would re-send them
+                logger.exception("Failed to mark notified for %s: %s", profile_id, exc)
 
     return {"batchItemFailures": failures}

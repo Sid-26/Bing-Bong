@@ -11,8 +11,12 @@ def fetch_board_listings(
     board_url: str,
     max_pages: int = 5,
     proxy_url: str | None = None,
+    facets: dict[str, list[str]] | None = None,
 ) -> list[dict[str, str | None]]:
-    """Fetch raw job listings (url, title, location, workplace_type) once per board."""
+    """
+    Fetch raw job listings (url, title, location, workplace_type) once per board.
+    facets: Workday appliedFacets, e.g. {"Country": ["<id>"]}. Ignored for other ATSs.
+    """
     parsed = urlparse(board_url)
     host = parsed.netloc.lower()
     parts = [p for p in parsed.path.split("/") if p]
@@ -74,7 +78,7 @@ def fetch_board_listings(
                 resp = client.request_with_backoff(
                     "POST",
                     api_url,
-                    json={"appliedFacets": {}, "limit": 20, "offset": offset, "searchText": ""},
+                    json={"appliedFacets": facets or {}, "limit": 20, "offset": offset, "searchText": ""},
                     headers={"Content-Type": "application/json", "Accept": "application/json"},
                 )
                 if resp.status_code != 200:
