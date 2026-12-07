@@ -11,7 +11,7 @@ Globals:
     Environment:
       Variables:
         JOBS_TABLE_NAME: !Ref JobsTable
-        PROFILES_TABLE_NAME: !Ref ProfilesTable
+        CONFIG_BUCKET: !Ref ConfigBucket
         SCRAPE_QUEUE_URL: !Ref ScrapeJobsQueue
         DISCORD_QUEUE_URL: !Ref DiscordNotifyQueue
 
@@ -46,19 +46,17 @@ Resources:
             ReadCapacityUnits: 5
             WriteCapacityUnits: 5
 
-  ProfilesTable:
-    Type: AWS::DynamoDB::Table
+  ConfigBucket:
+    Type: AWS::S3::Bucket
     Properties:
-      BillingMode: PROVISIONED
-      ProvisionedThroughput:
-        ReadCapacityUnits: 2
-        WriteCapacityUnits: 2
-      AttributeDefinitions:
-        - AttributeName: profile_id
-          AttributeType: S
-      KeySchema:
-        - AttributeName: profile_id
-          KeyType: HASH
+      BucketName: !Sub "job-scraper-config-${AWS::AccountId}-${AWS::Region}"
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
 
   ScrapeJobsDLQ:
     Type: AWS::SQS::Queue
@@ -68,7 +66,7 @@ Resources:
   ScrapeJobsQueue:
     Type: AWS::SQS::Queue
     Properties:
-      VisibilityTimeout: 240
+      VisibilityTimeout: 720
       RedrivePolicy:
         deadLetterTargetArn: !GetAtt ScrapeJobsDLQ.Arn
         maxReceiveCount: 3
@@ -92,7 +90,7 @@ Resources:
       Dockerfile: Dockerfile
       DockerContext: .
     Properties:
-      Timeout: 90
+      Timeout: 300
       ImageConfig:
         Command: ["handlers.discover_handler"]
       Environment:
@@ -101,8 +99,8 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
-        - DynamoDBReadPolicy:
-            TableName: !Ref ProfilesTable
+        - S3ReadPolicy:
+            BucketName: !Ref ConfigBucket
         - SQSSendMessagePolicy:
             QueueName: !GetAtt ScrapeJobsQueue.QueueName
 
@@ -112,9 +110,14 @@ Resources:
       Dockerfile: Dockerfile
       DockerContext: .
     Properties:
-      Timeout: 40
+      Timeout: 120
       ImageConfig:
         Command: ["handlers.extract_handler"]
+      Environment:
+        Variables:
+          # Must match maxReceiveCount on ScrapeJobsQueue: on this delivery attempt a
+          # failed extraction marks the posting processed instead of retrying
+          SCRAPE_MAX_RECEIVE_COUNT: "3"
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
@@ -125,9 +128,9 @@ Resources:
           Type: SQS
           Properties:
             Queue: !GetAtt ScrapeJobsQueue.Arn
-            BatchSize: 2
+            BatchSize: 1
             ScalingConfig:
-              MaximumConcurrency: 2
+              MaximumConcurrency: 4
             FunctionResponseTypes:
               - ReportBatchItemFailures
 
@@ -143,8 +146,8 @@ Resources:
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
-        - DynamoDBReadPolicy:
-            TableName: !Ref ProfilesTable
+        - S3ReadPolicy:
+            BucketName: !Ref ConfigBucket
       Events:
         DiscordQueueEvent:
           Type: SQS
@@ -156,6 +159,25 @@ Resources:
               MaximumConcurrency: 2
             FunctionResponseTypes:
               - ReportBatchItemFailures
+
+  CleanupFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      Dockerfile: Dockerfile
+      DockerContext: .
+    Properties:
+      Timeout: 300
+      ImageConfig:
+        Command: ["handlers.cleanup_handler"]
+      Environment:
+        Variables:
+          # Delete rows marked inactive (is_active = false) once first seen this long ago
+          DELETE_AFTER_DAYS: "14"
+          # Cap per run so deletes stay within the table's write capacity
+          CLEANUP_MAX_DELETES: "500"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
 
   DiscoverLogGroup:
     Type: AWS::Logs::LogGroup
@@ -175,6 +197,12 @@ Resources:
       LogGroupName: !Sub "/aws/lambda/${NotifyFunction}"
       RetentionInDays: 14
 
+  CleanupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${CleanupFunction}"
+      RetentionInDays: 14
+
   SchedulerRole:
     Type: AWS::IAM::Role
     Properties:
@@ -186,13 +214,15 @@ Resources:
               Service: scheduler.amazonaws.com
             Action: sts:AssumeRole
       Policies:
-        - PolicyName: InvokeDiscoverLambda
+        - PolicyName: InvokeScheduledLambdas
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
               - Effect: Allow
                 Action: lambda:InvokeFunction
-                Resource: !GetAtt DiscoverFunction.Arn
+                Resource:
+                  - !GetAtt DiscoverFunction.Arn
+                  - !GetAtt CleanupFunction.Arn
 
   BoardScanSchedule:
     Type: AWS::Scheduler::Schedule
@@ -205,3 +235,29 @@ Resources:
         Arn: !GetAtt DiscoverFunction.Arn
         RoleArn: !GetAtt SchedulerRole.Arn
         Input: "{}"
+
+  CleanupSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      ScheduleExpression: rate(1 day)
+      FlexibleTimeWindow:
+        Mode: FLEXIBLE
+        MaximumWindowInMinutes: 60
+      Target:
+        Arn: !GetAtt CleanupFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: "{}"
+
+Outputs:
+  JobsTableName:
+    Value: !Ref JobsTable
+  ConfigBucketName:
+    Value: !Ref ConfigBucket
+  DiscoverFunctionName:
+    Value: !Ref DiscoverFunction
+  CleanupFunctionName:
+    Value: !Ref CleanupFunction
+  ScrapeDLQUrl:
+    Value: !Ref ScrapeJobsDLQ
+  DiscordDLQUrl:
+    Value: !Ref DiscordNotifyDLQ

@@ -1,4 +1,4 @@
 -r requirements.txt
 boto3
 pytest
-moto[dynamodb,sqs]
+moto[dynamodb,sqs,s3]

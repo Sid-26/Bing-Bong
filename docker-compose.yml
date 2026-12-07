@@ -4,7 +4,7 @@ services:
     ports:
       - "4566:4566"
     environment:
-      - SERVICES=dynamodb,sqs
+      - SERVICES=dynamodb,sqs,s3
       - AWS_DEFAULT_REGION=us-east-1
 
   discover:
@@ -20,7 +20,7 @@ services:
       - AWS_ACCESS_KEY_ID=test
       - AWS_SECRET_ACCESS_KEY=test
       - JOBS_TABLE_NAME=jobs-local
-      - PROFILES_TABLE_NAME=profiles-local
+      - CONFIG_BUCKET=job-scraper-config-local
       - SCRAPE_QUEUE_URL=http://localstack:4566/000000000000/scrape-jobs-local
       - DISCORD_QUEUE_URL=http://localstack:4566/000000000000/discord-notify-local
       - SQS_MAX_DELAY_SECONDS=0
@@ -38,7 +38,7 @@ services:
       - AWS_ACCESS_KEY_ID=test
       - AWS_SECRET_ACCESS_KEY=test
       - JOBS_TABLE_NAME=jobs-local
-      - PROFILES_TABLE_NAME=profiles-local
+      - CONFIG_BUCKET=job-scraper-config-local
       - SCRAPE_QUEUE_URL=http://localstack:4566/000000000000/scrape-jobs-local
       - DISCORD_QUEUE_URL=http://localstack:4566/000000000000/discord-notify-local
 
@@ -55,4 +55,4 @@ services:
       - AWS_ACCESS_KEY_ID=test
       - AWS_SECRET_ACCESS_KEY=test
       - JOBS_TABLE_NAME=jobs-local
-      - PROFILES_TABLE_NAME=profiles-local
+      - CONFIG_BUCKET=job-scraper-config-local
