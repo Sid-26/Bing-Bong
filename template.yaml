@@ -152,6 +152,8 @@ Resources:
             Queue: !GetAtt DiscordNotifyQueue.Arn
             BatchSize: 10
             MaximumBatchingWindowInSeconds: 30
+            ScalingConfig:
+              MaximumConcurrency: 2
             FunctionResponseTypes:
               - ReportBatchItemFailures
 
@@ -195,10 +197,10 @@ Resources:
   BoardScanSchedule:
     Type: AWS::Scheduler::Schedule
     Properties:
-      ScheduleExpression: rate(1 hour)
+      ScheduleExpression: rate(15 minutes)
       FlexibleTimeWindow:
         Mode: FLEXIBLE
-        MaximumWindowInMinutes: 15
+        MaximumWindowInMinutes: 3
       Target:
         Arn: !GetAtt DiscoverFunction.Arn
         RoleArn: !GetAtt SchedulerRole.Arn
