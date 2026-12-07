@@ -4,7 +4,9 @@ Description: Serverless Job Scraper
 
 Globals:
   Function:
-    PackageType: Image
+    # Zip packages: `sam build` installs src/requirements.txt next to the code in src/
+    Runtime: python3.14
+    CodeUri: src/
     Architectures:
       - arm64
     MemorySize: 256
@@ -94,13 +96,9 @@ Resources:
 
   DiscoverFunction:
     Type: AWS::Serverless::Function
-    Metadata:
-      Dockerfile: Dockerfile
-      DockerContext: .
     Properties:
+      Handler: handlers.discover_handler
       Timeout: 300
-      ImageConfig:
-        Command: ["handlers.discover_handler"]
       Environment:
         Variables:
           SQS_MAX_DELAY_SECONDS: "300"
@@ -114,13 +112,9 @@ Resources:
 
   ExtractFunction:
     Type: AWS::Serverless::Function
-    Metadata:
-      Dockerfile: Dockerfile
-      DockerContext: .
     Properties:
+      Handler: handlers.extract_handler
       Timeout: 120
-      ImageConfig:
-        Command: ["handlers.extract_handler"]
       Environment:
         Variables:
           # Must match maxReceiveCount on ScrapeJobsQueue: on this delivery attempt a
@@ -144,13 +138,9 @@ Resources:
 
   NotifyFunction:
     Type: AWS::Serverless::Function
-    Metadata:
-      Dockerfile: Dockerfile
-      DockerContext: .
     Properties:
+      Handler: handlers.notify_handler
       Timeout: 20
-      ImageConfig:
-        Command: ["handlers.notify_handler"]
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
@@ -170,13 +160,9 @@ Resources:
 
   CleanupFunction:
     Type: AWS::Serverless::Function
-    Metadata:
-      Dockerfile: Dockerfile
-      DockerContext: .
     Properties:
+      Handler: handlers.cleanup_handler
       Timeout: 300
-      ImageConfig:
-        Command: ["handlers.cleanup_handler"]
       Environment:
         Variables:
           # Delete rows marked inactive (is_active = false) once first seen this long ago
