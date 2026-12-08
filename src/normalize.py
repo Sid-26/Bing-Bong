@@ -1,10 +1,22 @@
 from __future__ import annotations
 
+import logging
+import re
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
 from http_client import StealthClient, jitter_sleep
+
+logger = logging.getLogger(__name__)
+
+# A path that looks like one job posting (/job/<title>/<id>/). Board pages also link to
+# categories (/go/AML/123/), search and pagination links and site navigation: those are
+# not postings, and the link text alone ("AML", "Data") can match a title keyword
+JOB_LINK_RE = re.compile(
+    r"/(?:jobs?|jobdetail|job-detail|postings?|positions?|openings?|vacanc(?:y|ies)|requisitions?)/",
+    re.IGNORECASE,
+)
 
 
 def fetch_board_listings(
@@ -194,8 +206,18 @@ def fetch_board_listings(
             text = (a.get_text(" ", strip=True) or a.get("aria-label") or "").strip()
             if not href.startswith("http") or not text or href in seen_html:
                 continue
+            if not JOB_LINK_RE.search(urlparse(href).path):
+                continue
             seen_html.add(href)
             html_listings.append(
                 {"url": href, "title": text, "location": None, "workplace_type": None}
+            )
+
+        if not html_listings:
+            logger.warning(
+                "No job-like links on %s (%d links on the page): its jobs may load with "
+                "JavaScript, or it has no openings",
+                board_url,
+                len(anchors),
             )
         return html_listings
