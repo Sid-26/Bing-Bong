@@ -1,8 +1,12 @@
+import logging
 from types import SimpleNamespace
+
+import pytest
 
 import normalize
 
 WORKDAY_URL = "https://rbc.wd3.myworkdayjobs.com/en-US/RBCGLOBAL1"
+BOARD_URL = "https://jobs.example.com/search/?q=&locationsearch=Toronto"
 
 
 class _FakeClient:
@@ -55,3 +59,108 @@ def test_workday_defaults_to_no_facets_and_empty_search(monkeypatch):
 
     assert posts[0]["appliedFacets"] == {}
     assert posts[0]["searchText"] == ""
+
+
+def _fetch_page(monkeypatch, body, url=BOARD_URL, status=200):
+    """fetch_board_listings for a plain HTML or XML page that the fake client returns."""
+
+    class _PageClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def request_with_backoff(self, method, request_url, **kwargs):
+            return SimpleNamespace(status_code=status, text=body)
+
+    monkeypatch.setattr(normalize, "StealthClient", lambda proxy_url=None: _PageClient())
+    return normalize.fetch_board_listings(url)
+
+
+# What a SuccessFactors search page links to: navigation, categories, pagination and postings
+BOARD_HTML = """
+<html><body>
+  <a href="/">Home</a>
+  <a href="/go/AML/2574017/">AML</a>
+  <a href="/go/Data-Governance/8652647/">Data Governance</a>
+  <a href="/search/?q=&startrow=25">Next page</a>
+  <a href="/content/About-Us/?locale=en_US">About us</a>
+  <a href="/job/Toronto-Data-Analyst-ON/1001/">Data Analyst</a>
+  <a href="/job/Toronto-AML-Investigator-ON/1002/"> AML Investigator </a>
+  <a href="/job/Toronto-Data-Analyst-ON/1001/">Data Analyst</a>
+  <a href="https://jobs.example.com/job/Remote-QA-Engineer/1003/" aria-label="QA Engineer"></a>
+  <a href="/job/Toronto-Icon-Only/1004/"></a>
+</body></html>
+"""
+
+
+def test_html_board_keeps_only_links_that_look_like_job_postings(monkeypatch):
+    listings = _fetch_page(monkeypatch, BOARD_HTML)
+
+    # Category pages (/go/AML/...), pagination, nav and About us are not postings, even
+    # though "AML" and "Data Governance" would match a title keyword
+    assert [(j["url"], j["title"]) for j in listings] == [
+        ("https://jobs.example.com/job/Toronto-Data-Analyst-ON/1001/", "Data Analyst"),
+        ("https://jobs.example.com/job/Toronto-AML-Investigator-ON/1002/", "AML Investigator"),
+        ("https://jobs.example.com/job/Remote-QA-Engineer/1003/", "QA Engineer"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "path, is_job",
+    [
+        ("/job/Toronto-Analyst/123/", True),
+        ("/ey/job/Toronto-Analyst/123-en_US", True),
+        ("/careers/jobs/123/", True),
+        ("/en/JobDetail/123", True),
+        ("/go/AML/2574017/", False),
+        ("/search/", False),
+        ("/jobsatcity/search/", False),
+        ("/content/Our-Jobs/", False),
+        ("/", False),
+    ],
+)
+def test_job_link_pattern(path, is_job):
+    assert bool(normalize.JOB_LINK_RE.search(path)) is is_job
+
+
+def test_html_board_without_job_links_warns_and_returns_nothing(monkeypatch, caplog):
+    html = (
+        '<a href="/">Home</a><a href="/go/AML/1/">AML</a>'
+        '<a href="/search/">Search</a><a href="/careers">Careers</a>'
+    )
+
+    with caplog.at_level(logging.WARNING, logger="normalize"):
+        listings = _fetch_page(monkeypatch, html)
+
+    assert listings == []
+    assert "No job-like links" in caplog.text
+    assert BOARD_URL in caplog.text
+
+
+def test_html_board_with_almost_no_links_is_still_an_empty_js_shell(monkeypatch):
+    with pytest.raises(RuntimeError, match="empty JS shell"):
+        _fetch_page(monkeypatch, '<a href="/">Home</a>')
+
+
+def test_sitemap_listings_are_not_filtered_by_link_pattern(monkeypatch):
+    # A sitemap lists postings only, so none of its URLs may be dropped
+    sitemap = (
+        '<?xml version="1.0"?><urlset>'
+        "<url><loc>https://jobs.example.com/roles/data-analyst-1</loc></url>"
+        "<url><loc>https://jobs.example.com/job/qa-2</loc></url>"
+        "</urlset>"
+    )
+
+    listings = _fetch_page(monkeypatch, sitemap, url="https://jobs.example.com/sitemap.xml")
+
+    assert [j["url"] for j in listings] == [
+        "https://jobs.example.com/roles/data-analyst-1",
+        "https://jobs.example.com/job/qa-2",
+    ]
+
+
+def test_html_board_error_status_still_raises(monkeypatch):
+    with pytest.raises(RuntimeError, match="Board discovery failed"):
+        _fetch_page(monkeypatch, "", status=503)
