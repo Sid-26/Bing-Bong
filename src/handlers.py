@@ -53,24 +53,40 @@ def _fetch_listings(comp: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     with them first (the API filters server-side). If that request fails or returns
     nothing (a stale facet id fails silently that way), it is fetched once more with no
     facets and facets_dropped is True, so the caller falls back to location_keywords.
+    A facet key the board does not have is ignored by Workday, which then returns every
+    posting: that is logged, and facets_dropped is True unless another location facet
+    on the board still works.
     """
 
-    def fetch(facets: dict[str, Any] | None) -> list[dict[str, Any]]:
+    def fetch(
+        facets: dict[str, Any] | None, ignored: list[str] | None = None
+    ) -> list[dict[str, Any]]:
         return fetch_board_listings(
             comp["url"],
             max_pages=comp["max_pages"],
             proxy_url=comp.get("proxy_url"),
             facets=facets,
             search_text=comp.get("search_text"),
+            ignored_facets=ignored,
         )
 
     facets = comp.get("facets")
     if not facets:
         return fetch(None), False
+    ignored: list[str] = []
     try:
-        listings = fetch(facets)
+        listings = fetch(facets, ignored)
         if listings:
-            return listings, False
+            if not ignored:
+                return listings, False
+            logger.warning(
+                "Facet key(s) %s are not filters on %s, so Workday ignored them; "
+                "location keywords apply unless a working location facet remains",
+                ignored,
+                comp["name"],
+            )
+            working = {**comp, "facets": {k: v for k, v in facets.items() if k not in ignored}}
+            return listings, not _has_location_facet(working)
         logger.warning(
             "Facets returned no postings for %s; retrying without them", comp["name"]
         )
@@ -101,7 +117,10 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     the keywords apply. If the facet request fails or returns nothing, the board is
     fetched without facets and the keywords apply after all. An explicit
     skip_location_keywords true/false on the entry overrides the auto rule (a board
-    that fell back to no facets always uses the keywords).
+    that fell back to no facets always uses the keywords). A facet key the board does
+    not have counts the same way: Workday ignores it and returns every posting, so the
+    keywords apply (and a warning names the key), unless another location facet on that
+    board still works.
 
     Age: a profile's max_age_days drops postings older than that. Stage 1 uses the age the
     board's list shows (Workday, Greenhouse, Lever) and Stage 2 the posting's own date.
@@ -280,6 +299,13 @@ def _match_profile(prof: dict[str, Any], job: dict[str, Any], blob: str) -> list
     return hits
 
 
+def _match_reasons(prof: dict[str, Any], hits: list[str]) -> list[str]:
+    """What this alert was actually checked on: the title, the location only when location
+    keywords were applied to the board (not when the board's own filter did that job),
+    then the description keyword hits."""
+    return ["Title", *(["Location"] if prof.get("location_keywords") else []), *hits]
+
+
 def _build_embed(item: dict[str, Any], profile_name: str) -> dict[str, Any]:
     """One Discord embed per alert: linked title, Location, Matched, Posted (when known), profile footer."""
     fields = [
@@ -352,7 +378,7 @@ def extract_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                             "location": job.get("location") or job.get("workplace_type") or "Unspecified",
                             "url": job["url"],
                             "posted_date": job.get("posted_date"),
-                            "match_reasons": hits,
+                            "match_reasons": _match_reasons(prof, hits),
                         }
                     ),
                 )

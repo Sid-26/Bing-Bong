@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 from http_client import StealthClient
-from utils import posted_iso_date
+from utils import location_from_job_url, posted_iso_date
 
 
 def html_to_text(raw_html: str | None) -> str | None:
@@ -273,6 +273,9 @@ def extract_job(
 
         direct = extract_direct_stealth(url, client)
         if direct:
+            # Pages with no location text (SuccessFactors): fall back to the one in the link
+            if not direct.get("location"):
+                direct["location"] = location_from_job_url(url)
             return direct
 
     raise RuntimeError(f"HTTP extraction failed (likely JS-only or blocked): {url}")

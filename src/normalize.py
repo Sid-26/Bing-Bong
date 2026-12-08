@@ -7,7 +7,7 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from http_client import StealthClient, jitter_sleep
-from utils import days_since, workday_posted_days
+from utils import days_since, location_from_job_url, workday_posted_days
 
 logger = logging.getLogger(__name__)
 
@@ -20,12 +20,28 @@ JOB_LINK_RE = re.compile(
 )
 
 
+def _facet_names(tree: object) -> set[str]:
+    """Every facetParameter name in a Workday search response's "facets" tree, nested groups included."""
+    names: set[str] = set()
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            if node.get("facetParameter"):
+                names.add(node["facetParameter"])
+            stack.extend(node.get("values") or [])
+        elif isinstance(node, list):
+            stack.extend(node)
+    return names
+
+
 def fetch_board_listings(
     board_url: str,
     max_pages: int = 5,
     proxy_url: str | None = None,
     facets: dict[str, list[str]] | None = None,
     search_text: str | None = None,
+    ignored_facets: list[str] | None = None,
 ) -> list[dict[str, str | int | None]]:
     """
     Fetch raw job listings (url, title, location, workplace_type, posted_days_ago) once
@@ -39,6 +55,11 @@ def fetch_board_listings(
         query string a real career-site filter produces. board_url must not carry a
         ?query, since posting links are built as board_url + externalPath.
     search_text: Workday's own free-text search box.
+    ignored_facets: Workday silently ignores a facet key the board does not have, and then
+        returns every posting. When a list is passed, the facet keys that are not one of the
+        board's own filters (read from the search response) are added to it, so the caller
+        can tell the board was not filtered. Nothing is added when the response lists no
+        filters at all (cannot tell).
     """
     parsed = urlparse(board_url)
     host = parsed.netloc.lower()
@@ -119,6 +140,10 @@ def fetch_board_listings(
                 payload = resp.json()
                 if page_num == 0:
                     total = payload.get("total", 0)
+                    if ignored_facets is not None and facets:
+                        known = _facet_names(payload.get("facets"))
+                        if known:
+                            ignored_facets.extend(key for key in facets if key not in known)
 
                 postings = payload.get("jobPostings") or []
                 if not postings:
@@ -216,8 +241,14 @@ def fetch_board_listings(
             if not JOB_LINK_RE.search(urlparse(href).path):
                 continue
             seen_html.add(href)
+            # These pages show no location text, but the posting link usually carries one
             html_listings.append(
-                {"url": href, "title": text, "location": None, "workplace_type": None}
+                {
+                    "url": href,
+                    "title": text,
+                    "location": location_from_job_url(href),
+                    "workplace_type": None,
+                }
             )
 
         if not html_listings:

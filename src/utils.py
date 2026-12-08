@@ -1,5 +1,5 @@
 from datetime import date, datetime, timezone
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 import hashlib
 import re
 
@@ -25,6 +25,34 @@ def format_posted_date(raw: object) -> str | None:
     """YYYY-MM-DD from an ISO date or datetime string; None when absent or in another format."""
     match = re.match(r"\s*(\d{4}-\d{2}-\d{2})", raw) if isinstance(raw, str) else None
     return match.group(1) if match else None
+
+
+# A posting slug may end in a two-letter region, then a Canadian postal code: ...-ON or ...-ON-M5H-0B3
+_JOB_SLUG_REGION_RE = re.compile(r"-([A-Z]{2})(?:-[A-Z]\d[A-Z]-\d[A-Z]\d)?$")
+
+
+def location_from_job_url(url: str | None) -> str | None:
+    """
+    A location read from the slug of a SuccessFactors-style posting link, for pages that
+    show no location text. The slug is <City>-<title words>[-<REGION>[-<postal code>]]:
+    .../job/Toronto-Business-Analyst,-Payments-ON/604606817 gives "Toronto, ON", and a slug
+    with no region gives just its first word ("Remote-Data-Analyst" gives "Remote"). This
+    function does not decide which places are wanted: the profile's location_keywords do,
+    so allowing or blocking a country or "remote" is a config change. None when the link
+    has no /job/<slug> part.
+    """
+    if not url:
+        return None
+    parts = [unquote(p) for p in urlparse(url).path.split("/") if p]
+    try:
+        slug = parts[parts.index("job") + 1]
+    except (ValueError, IndexError):
+        return None
+    city = slug.split("-", 1)[0].strip(", ")
+    if not city:
+        return None
+    region = _JOB_SLUG_REGION_RE.search(slug)
+    return f"{city}, {region.group(1)}" if region else city
 
 
 def _utc_date(posted: object) -> date | None:
