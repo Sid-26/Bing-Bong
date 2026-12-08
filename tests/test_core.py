@@ -1,4 +1,7 @@
-from extract import parse_json_ld
+from datetime import datetime, timezone
+from types import SimpleNamespace
+
+from extract import extract_backend_api, parse_json_ld
 from filters import find_keyword_hits, matches_location, matches_title
 from utils import canonicalize_url, hash_url
 
@@ -41,6 +44,43 @@ def test_canonicalize_url_strips_tracking_params():
     u2 = "https://boards.greenhouse.io/acme/jobs/123"
     assert canonicalize_url(u1) == u2
     assert hash_url(canonicalize_url(u1)) == hash_url(canonicalize_url(u2))
+
+
+class _JsonApiClient:
+    """Answers every request with one JSON payload, like a board's public job API."""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def request_with_backoff(self, method, url, **kwargs):
+        return SimpleNamespace(status_code=200, json=lambda: self.payload)
+
+
+def test_lever_posted_date_is_the_created_at_day():
+    created_ms = int(datetime(2026, 11, 30, 23, 30, tzinfo=timezone.utc).timestamp() * 1000)
+    payload = {"id": "abc", "text": "Data Analyst", "categories": {}, "createdAt": created_ms}
+
+    job = extract_backend_api("https://jobs.lever.co/pcc/abc", _JsonApiClient(payload))
+
+    assert job["posted_date"] == "2026-11-30"
+
+
+def test_lever_posting_without_created_at_has_no_posted_date():
+    payload = {"id": "abc", "text": "Data Analyst", "categories": {}}
+
+    job = extract_backend_api("https://jobs.lever.co/pcc/abc", _JsonApiClient(payload))
+
+    assert job["posted_date"] is None
+
+
+def test_greenhouse_posted_date_is_updated_at():
+    payload = {"id": 101, "title": "Data Analyst", "updated_at": "2026-12-03T14:22:11-05:00"}
+
+    job = extract_backend_api(
+        "https://boards.greenhouse.io/acme/jobs/101", _JsonApiClient(payload)
+    )
+
+    assert job["posted_date"] == "2026-12-03T14:22:11-05:00"
 
 
 def test_parse_json_ld_merges_multiple_locations():

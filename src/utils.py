@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import hashlib
 import re
@@ -25,6 +25,81 @@ def format_posted_date(raw: object) -> str | None:
     """YYYY-MM-DD from an ISO date or datetime string; None when absent or in another format."""
     match = re.match(r"\s*(\d{4}-\d{2}-\d{2})", raw) if isinstance(raw, str) else None
     return match.group(1) if match else None
+
+
+def _utc_date(posted: object) -> date | None:
+    """UTC calendar date of an ISO date/datetime string or epoch milliseconds; None otherwise."""
+    if isinstance(posted, bool):
+        return None
+    if isinstance(posted, (int, float)):
+        try:
+            return datetime.fromtimestamp(posted / 1000, tz=timezone.utc).date()
+        except (OverflowError, OSError, ValueError):
+            return None
+    if not isinstance(posted, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(posted.strip())
+    except ValueError:
+        # Not strict ISO (e.g. "+0000" offsets, extra digits): fall back to its date part
+        try:
+            return date.fromisoformat(format_posted_date(posted) or "")
+        except ValueError:
+            return None
+    # A date or datetime without an offset is taken as UTC already
+    return (parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed).date()
+
+
+def posted_iso_date(posted: object) -> str | None:
+    """YYYY-MM-DD (UTC) for an ISO string or epoch milliseconds; None when unreadable."""
+    day = _utc_date(posted)
+    return day.isoformat() if day else None
+
+
+def days_since(posted: object, today: date | None = None) -> int | None:
+    """
+    Whole days from a posting date to today, both on the UTC calendar (a posting from
+    today is 0). Takes an ISO date/datetime string or epoch milliseconds (Lever's
+    createdAt). None when the date is missing or unreadable; a date in the future
+    (clock skew between sites) counts as 0.
+    """
+    posted_day = _utc_date(posted)
+    if posted_day is None:
+        return None
+    today = today or datetime.now(timezone.utc).date()
+    return max(0, (today - posted_day).days)
+
+
+def workday_posted_days(text: object) -> int | None:
+    """
+    Age in days from the text Workday shows in its job list: "Posted Today" is 0,
+    "Posted Yesterday" 1, "Posted 3 Days Ago" 3 and "Posted 30+ Days Ago" 30 (at least
+    that old). None when the text is missing or in another form.
+    """
+    if not isinstance(text, str):
+        return None
+    lowered = text.lower()
+    if "today" in lowered:
+        return 0
+    if "yesterday" in lowered:
+        return 1
+    match = re.search(r"(\d+)\+?\s*days?\s*ago", lowered)
+    return int(match.group(1)) if match else None
+
+
+def within_age_window(age_days: int | None, max_age_days: object) -> bool:
+    """
+    True when a posting of this age passes the profile's max_age_days (an age equal to
+    the limit still passes). No limit (missing, 0, negative or not a number) or an
+    unknown age passes, so postings that carry no date are never dropped for age.
+    """
+    try:
+        limit = int(max_age_days)
+    except (TypeError, ValueError):
+        return True
+    if limit <= 0 or age_days is None:
+        return True
+    return age_days <= limit
 
 
 def canonicalize_url(url: str) -> str:

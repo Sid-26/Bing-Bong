@@ -16,7 +16,7 @@ from extract import extract_job
 from filters import find_keyword_hits, matches_location, matches_title
 from normalize import fetch_board_listings
 from profiles import load_active_profiles, load_notify_settings
-from utils import format_posted_date
+from utils import days_since, format_posted_date, within_age_window
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -102,6 +102,10 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     fetched without facets and the keywords apply after all. An explicit
     skip_location_keywords true/false on the entry overrides the auto rule (a board
     that fell back to no facets always uses the keywords).
+
+    Age: a profile's max_age_days drops postings older than that. Stage 1 uses the age the
+    board's list shows (Workday, Greenhouse, Lever) and Stage 2 the posting's own date.
+    Postings with no date pass. Postings dropped at Stage 1 are not recorded.
     """
     sqs = _get_sqs()
     store = _get_store()
@@ -126,6 +130,7 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             "blacklist": prof.get("blacklist", []),
             "location_keywords": prof.get("location_keywords", []),
             "desc_keywords": prof.get("desc_keywords", []),
+            "max_age_days": prof.get("max_age_days"),
             "seed_mode": seed_mode,
         }
 
@@ -195,6 +200,9 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             if not item_url:
                 continue
             for watcher in board_watchers:
+                # Too old for this profile; listings that show no age pass to Stage 2
+                if not within_age_window(item.get("posted_days_ago"), watcher["max_age_days"]):
+                    continue
                 if not matches_title(
                     item.get("title"),
                     watcher["title_keywords"],
@@ -243,9 +251,13 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
 def _match_profile(prof: dict[str, Any], job: dict[str, Any], blob: str) -> list[str] | None:
     """
-    Stage 2 filters for one profile (title, location, description keywords). Returns
-    the description keyword hits when the job passes all of them, otherwise None.
+    Stage 2 filters for one profile (posting age, title, location, description keywords).
+    Returns the description keyword hits when the job passes all of them, otherwise None.
+    A posting with no readable date passes the age check.
     """
+    if not within_age_window(days_since(job.get("posted_date")), prof.get("max_age_days")):
+        return None
+
     if not matches_title(
         job.get("title"),
         prof.get("title_keywords"),

@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from bs4 import BeautifulSoup
 
 from http_client import StealthClient
+from utils import posted_iso_date
 
 
 def html_to_text(raw_html: str | None) -> str | None:
@@ -151,7 +152,7 @@ def extract_backend_api(url: str, client: StealthClient) -> dict[str, Any] | Non
                 "location": cats.get("location"),
                 "workplace_type": data.get("workplaceType"),
                 "employment_type": cats.get("commitment"),
-                "posted_date": None,
+                "posted_date": posted_iso_date(data.get("createdAt")),
                 "description": data.get("descriptionPlain") or html_to_text(data.get("description")),
             }
 
