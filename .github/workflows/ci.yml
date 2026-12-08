@@ -1,0 +1,56 @@
+name: CI/CD
+
+# Runs only on pushes to the live branch: tests first, then deploy if they pass.
+on:
+  push:
+    branches: [live]
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  STACK_NAME: job-alerts-pipeline
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements-test.txt
+
+      - run: pip install -r requirements-test.txt
+
+      # moto fakes DynamoDB, SQS and S3, so the tests need no AWS credentials
+      - run: python -m pytest -q
+
+  deploy:
+    needs: test
+    # The Lambdas are arm64, so build on an arm64 runner (free for public repos)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/setup-sam@v2
+
+      - run: sam build --use-container
+
+      - run: >
+          sam deploy
+          --stack-name ${{ env.STACK_NAME }}
+          --region ${{ env.AWS_REGION }}
+          --resolve-s3
+          --capabilities CAPABILITY_IAM
+          --no-confirm-changeset
+          --no-fail-on-empty-changeset
