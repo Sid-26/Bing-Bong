@@ -1,9 +1,12 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+
+import extract as extract_module
 from extract import extract_backend_api, parse_json_ld
 from filters import find_keyword_hits, matches_location, matches_title
-from utils import canonicalize_url, hash_url
+from utils import canonicalize_url, hash_url, location_from_job_url
 
 
 TITLE_KWS = ["ml", "software", "developer", "analyst", "service desk"]
@@ -44,6 +47,95 @@ def test_canonicalize_url_strips_tracking_params():
     u2 = "https://boards.greenhouse.io/acme/jobs/123"
     assert canonicalize_url(u1) == u2
     assert hash_url(canonicalize_url(u1)) == hash_url(canonicalize_url(u2))
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        # Real SuccessFactors posting links: <City>-<title words>-<region>[-<postal code>]
+        ("https://jobs.scotiabank.com/job/Toronto-Business-System-Analyst%2C-Payments-ON/604606817", "Toronto, ON"),
+        ("https://careers.ey.com/ey/job/Toronto-Analyst-or-Associate%2C-Debt-Capital-Advisory-ON-M5H-0B3/", "Toronto, ON"),
+        ("https://jobs.opg.com/job/Pickering-Project-Leader-ON-L1V-2R5/608611417/", "Pickering, ON"),
+        (
+            "https://careers.deloitte.ca/job/Toronto%2C-ON-conseiller-principal-ou-conseill%C3%A8re-principale"
+            "-MS-Dynamics-365-F&O%2C-Cha%C3%AEne-de-l'approvisionnement-ON-M5H-0A9/1278802700/",
+            "Toronto, ON",
+        ),
+        ("https://x.example.com/job/Remote-Data-Analyst-ON/12", "Remote, ON"),
+        # The parser reads what the link says and does not judge it: any region, or none
+        ("https://x.example.com/job/Austin-Data-Engineer-TX/12", "Austin, TX"),
+        ("https://x.example.com/job/Remote-Data-Analyst/12", "Remote"),
+        ("https://x.example.com/job/Toronto-Business-Analyst/12", "Toronto"),
+        # Not a posting link
+        ("https://x.example.com/careers/abc-ON", None),
+        ("https://x.example.com/job/", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_location_from_job_url(url, expected):
+    assert location_from_job_url(url) == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "passes"),
+    [
+        ("https://x.example.com/job/Toronto-Business-Analyst-ON/1", True),
+        ("https://x.example.com/job/Mississauga-Business-Analyst-ON/1", True),  # "ON" via the Ontario rule
+        ("https://x.example.com/job/Remote-Data-Analyst/1", True),
+        ("https://x.example.com/job/Remote-Data-Analyst-TX/1", True),  # "remote" is in the keywords
+        ("https://x.example.com/job/Austin-Data-Engineer-TX/1", False),
+        ("https://x.example.com/job/Chicago-Data-Engineer-IL-60601/1", False),
+    ],
+)
+def test_the_location_keywords_decide_whether_a_link_location_is_wanted(url, passes):
+    # LOCATIONS is Canada and remote only: nothing about countries lives in the parser
+    assert matches_location(location_from_job_url(url), None, LOCATIONS, allow_missing=False) is passes
+
+
+class _NullClient:
+    def __init__(self, **_kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+
+def _extract_direct(monkeypatch, url, page_result):
+    """extract_job when the board has no backend API and the page itself returns page_result."""
+    monkeypatch.setattr(extract_module, "StealthClient", _NullClient)
+    monkeypatch.setattr(extract_module, "extract_backend_api", lambda *_a, **_k: None)
+    monkeypatch.setattr(extract_module, "extract_direct_stealth", lambda *_a, **_k: page_result)
+    return extract_module.extract_job(url)
+
+
+def test_extract_falls_back_to_the_location_in_the_link_when_the_page_has_none(monkeypatch):
+    url = "https://jobs.scotiabank.com/job/Toronto-Business-System-Analyst%2C-Payments-ON/604606817"
+
+    job = _extract_direct(monkeypatch, url, {"method": "stealth_html", "title": "T", "location": None})
+
+    assert job["location"] == "Toronto, ON"
+
+
+def test_extract_keeps_the_location_the_page_gives(monkeypatch):
+    url = "https://jobs.scotiabank.com/job/Toronto-Business-System-Analyst%2C-Payments-ON/604606817"
+
+    job = _extract_direct(monkeypatch, url, {"method": "stealth_jsonld", "title": "T", "location": "Ottawa, ON"})
+
+    assert job["location"] == "Ottawa, ON"
+
+
+def test_extract_leaves_the_location_empty_when_the_link_is_not_a_posting_link(monkeypatch):
+    job = _extract_direct(
+        monkeypatch,
+        "https://x.example.com/careers/software-engineer",
+        {"method": "stealth_html", "location": None},
+    )
+
+    assert job["location"] is None
 
 
 class _JsonApiClient:

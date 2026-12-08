@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -123,7 +124,9 @@ def test_shared_board_dedupes_and_fans_out_to_both_profiles(aws_env, monkeypatch
     board_calls = []
 
     # Mirrors the real fetch_board_listings signature so a bad call would fail here
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         board_calls.append((board_url, max_pages))
         return [
             {
@@ -199,7 +202,9 @@ def test_profiles_with_different_companies_fetch_separate_boards(aws_env, monkey
 
     board_calls = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         board_calls.append(board_url)
         return []
 
@@ -230,7 +235,9 @@ def test_workday_facets_are_passed_to_fetch(aws_env, monkeypatch):
 
     seen = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         seen.append(facets)
         # Non-empty, so the empty-result fallback (a retry without facets) is not triggered
         return [
@@ -264,7 +271,9 @@ def test_search_text_is_passed_to_fetch_and_splits_a_shared_board(aws_env, monke
 
     seen = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         seen.append(search_text)
         return []
 
@@ -289,7 +298,9 @@ def test_skip_location_keywords_applies_per_board_in_both_stages(aws_env, monkey
         },
     )
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         return [
             {
                 "url": f"{board_url}/jobs/1",
@@ -367,6 +378,60 @@ def test_a_non_location_facet_still_uses_location_keywords(aws_env, monkeypatch)
     assert body["profiles"][0]["location_keywords"] == ["toronto"]
 
 
+def _fetch_reporting_ignored(ignored_keys, listings):
+    """A fake fetch_board_listings for a Workday board that ignored these facet keys."""
+
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
+        if ignored_facets is not None:
+            ignored_facets.extend(ignored_keys)
+        return listings
+
+    return fake_fetch
+
+
+def test_a_facet_key_the_board_ignores_falls_back_to_location_keywords(
+    aws_env, monkeypatch, caplog
+):
+    # RBC: Workday ignored the "Country" facet and returned every posting
+    _facet_profile(aws_env, facets={"Country": ["abc"]})
+    monkeypatch.setattr(
+        handlers, "fetch_board_listings", _fetch_reporting_ignored(["Country"], [VANCOUVER_JOB, TORONTO_JOB])
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+
+    body = _queued_bodies(aws_env)[0]
+    assert body["url"] == TORONTO_JOB["url"]
+    # The keywords travel with the message, so Extract applies them in Stage 2 as well
+    assert body["profiles"][0]["location_keywords"] == ["toronto"]
+    assert "Country" in caplog.text and "Acme" in caplog.text
+
+
+def test_an_ignored_facet_key_beats_an_explicit_skip_like_any_failed_facet(aws_env, monkeypatch):
+    _facet_profile(aws_env, facets={"Country": ["abc"]}, skip_location_keywords=True)
+    monkeypatch.setattr(
+        handlers, "fetch_board_listings", _fetch_reporting_ignored(["Country"], [VANCOUVER_JOB, TORONTO_JOB])
+    )
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+
+
+def test_an_ignored_non_location_key_leaves_a_working_location_facet_in_charge(aws_env, monkeypatch):
+    _facet_profile(aws_env, facets={"locations": ["abc"], "jobFamilyGroup": ["typo"]})
+    monkeypatch.setattr(
+        handlers,
+        "fetch_board_listings",
+        _fetch_reporting_ignored(["jobFamilyGroup"], [VANCOUVER_JOB, TORONTO_JOB]),
+    )
+
+    # The location facet still filters by place, so the keywords stay skipped
+    assert handlers.discover_handler({}, None) == {"enqueued": 2, "errors": []}
+    assert all(b["profiles"][0]["location_keywords"] == [] for b in _queued_bodies(aws_env))
+
+
 def test_explicit_skip_false_overrides_the_location_facet(aws_env, monkeypatch):
     _facet_profile(aws_env, facets={"locations": ["abc"]}, skip_location_keywords=False)
     monkeypatch.setattr(
@@ -384,7 +449,9 @@ def test_failed_facets_fall_back_to_location_keywords(aws_env, monkeypatch, face
     _facet_profile(aws_env, facets={"locations": ["stale-id"]})
     calls = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         calls.append(facets)
         if facets:
             if facet_failure == "raises":
@@ -410,7 +477,9 @@ def test_fallback_ignores_an_explicit_skip_because_nothing_filtered_the_location
 ):
     _facet_profile(aws_env, facets={"locations": ["stale-id"]}, skip_location_keywords=True)
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         return [] if facets else [VANCOUVER_JOB, TORONTO_JOB]
 
     monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
@@ -423,7 +492,9 @@ def test_board_is_reported_as_an_error_when_the_retry_fails_too(aws_env, monkeyp
     _facet_profile(aws_env, facets={"locations": ["abc"]})
     calls = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         calls.append(facets)
         raise RuntimeError("down")
 
@@ -440,7 +511,9 @@ def test_board_without_facets_is_fetched_once_even_when_empty(aws_env, monkeypat
     _facet_profile(aws_env)
     calls = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         calls.append(facets)
         return []
 
@@ -460,7 +533,9 @@ def test_discover_skips_inactive_and_broken_profiles(aws_env, monkeypatch):
 
     board_calls = []
 
-    def fake_fetch(board_url, max_pages=5, proxy_url=None, facets=None, search_text=None):
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
         board_calls.append(board_url)
         return []
 
@@ -692,7 +767,7 @@ def test_discover_age_limit_is_per_profile(aws_env, monkeypatch):
     }
 
 
-def _extract_posting(env, monkeypatch, posted_date, **watcher_extra):
+def _extract_posting(env, monkeypatch, posted_date, job_location="Toronto, ON", **watcher_extra):
     """Run Extract for one posting dated posted_date; returns (stored row, alerts queued)."""
     job_url = f"{ACME_URL}/jobs/101"
     watcher = {
@@ -711,7 +786,7 @@ def _extract_posting(env, monkeypatch, posted_date, **watcher_extra):
             "method": "greenhouse_api",
             "url": url,
             "title": "Data Engineer",
-            "location": "Toronto, ON",
+            "location": job_location,
             "posted_date": posted_date,
             "description": "Python every day.",
         },
@@ -749,6 +824,58 @@ def test_extract_applies_max_age_days_to_the_posting_date(aws_env, monkeypatch, 
     assert row.get("matched_profiles", set()) == ({"sid"} if alerted else set())
     # An old posting is still recorded as evaluated, so it is never fetched again
     assert row["evaluated_profiles"] == {"sid"}
+
+
+@pytest.mark.parametrize(
+    ("job_location", "alerted"),
+    [
+        ("TORONTO, Ontario, Canada", True),
+        ("PERSIARAN IRC 2, IOI RESORT CITY IOI CITY TOWER ONE:PUTRAJAYA", False),
+        ("New York, New York, United States of America", False),
+    ],
+)
+def test_extract_applies_the_location_keywords_the_message_carries(
+    aws_env, monkeypatch, job_location, alerted
+):
+    # A board whose facet was ignored: its keywords travel with the message
+    _row, alerts = _extract_posting(
+        aws_env, monkeypatch, None, job_location=job_location, location_keywords=["toronto"]
+    )
+
+    assert len(alerts) == (1 if alerted else 0)
+
+
+@pytest.mark.parametrize(
+    ("location_keywords", "desc_keywords", "expected"),
+    [
+        ([], [], ["Title"]),  # the board's own filter did the location work
+        (["toronto"], [], ["Title", "Location"]),
+        (["toronto"], ["python"], ["Title", "Location", "python"]),
+        ([], ["python"], ["Title", "python"]),
+    ],
+)
+def test_alert_reasons_list_only_what_was_checked(
+    aws_env, monkeypatch, location_keywords, desc_keywords, expected
+):
+    _row, alerts = _extract_posting(
+        aws_env, monkeypatch, None, location_keywords=location_keywords, desc_keywords=desc_keywords
+    )
+
+    assert json.loads(alerts[0]["Body"])["match_reasons"] == expected
+
+
+def test_embed_matched_field_joins_the_reasons():
+    item = {
+        "company": "Acme",
+        "title": "Data Engineer",
+        "location": "Toronto, ON",
+        "url": "https://example.com/1",
+        "match_reasons": ["Title", "Location", "python"],
+    }
+
+    fields = {f["name"]: f["value"] for f in handlers._build_embed(item, "Sid")["fields"]}
+
+    assert fields["Matched"] == "Title, Location, python"
 
 
 def test_extract_message_queued_before_the_setting_existed_has_no_age_limit(aws_env, monkeypatch):

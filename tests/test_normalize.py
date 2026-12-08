@@ -62,7 +62,7 @@ def test_workday_defaults_to_no_facets_and_empty_search(monkeypatch):
     assert posts[0]["searchText"] == ""
 
 
-def _fetch_json(monkeypatch, url, payload):
+def _fetch_json(monkeypatch, url, payload, **kwargs):
     """fetch_board_listings for a JSON board: the fake client answers every request with payload."""
 
     class _JsonClient:
@@ -77,7 +77,60 @@ def _fetch_json(monkeypatch, url, payload):
 
     monkeypatch.setattr(normalize, "StealthClient", lambda proxy_url=None: _JsonClient())
     monkeypatch.setattr(normalize, "jitter_sleep", lambda *_a, **_k: None)
-    return normalize.fetch_board_listings(url, max_pages=1)
+    return normalize.fetch_board_listings(url, max_pages=1, **kwargs)
+
+
+# What a Workday search response lists as the board's own filters: groups, with nested ones
+WORKDAY_FACETS = [
+    {"facetParameter": "timeType", "descriptor": "Full/Part-time", "values": [{"descriptor": "Full time", "id": "ft"}]},
+    {
+        "facetParameter": "locationMainGroup",
+        "values": [
+            {
+                "facetParameter": "locations",
+                "values": [{"descriptor": "Toronto, Ontario, Canada", "id": "tor", "count": 3}],
+            }
+        ],
+    },
+]
+ONE_POSTING = [{"externalPath": "/job/a", "title": "A"}]
+
+
+def _workday_ignored(monkeypatch, facets, response_facets):
+    """The facet keys fetch_board_listings reports as not being filters on the board."""
+    payload = {"total": 1, "jobPostings": ONE_POSTING}
+    if response_facets is not None:
+        payload["facets"] = response_facets
+    ignored = []
+    _fetch_json(monkeypatch, WORKDAY_URL, payload, facets=facets, ignored_facets=ignored)
+    return ignored
+
+
+def test_workday_reports_a_facet_key_the_board_does_not_have(monkeypatch):
+    # RBC-style: Workday ignores "Country" and returns every posting
+    ignored = _workday_ignored(monkeypatch, {"Country": ["can"], "timeType": ["ft"]}, WORKDAY_FACETS)
+
+    assert ignored == ["Country"]
+
+
+def test_workday_facet_keys_that_exist_are_not_reported_even_when_nested(monkeypatch):
+    ignored = _workday_ignored(monkeypatch, {"locations": ["tor"], "timeType": ["ft"]}, WORKDAY_FACETS)
+
+    assert ignored == []
+
+
+@pytest.mark.parametrize("response_facets", [None, [], "not a list"])
+def test_workday_reports_nothing_when_the_response_lists_no_filters(monkeypatch, response_facets):
+    # With no list to compare against there is no way to tell, so nothing is flagged
+    assert _workday_ignored(monkeypatch, {"Country": ["can"]}, response_facets) == []
+
+
+def test_ignored_facets_is_optional(monkeypatch):
+    payload = {"total": 1, "jobPostings": ONE_POSTING, "facets": WORKDAY_FACETS}
+
+    listings = _fetch_json(monkeypatch, WORKDAY_URL, payload, facets={"Country": ["can"]})
+
+    assert len(listings) == 1
 
 
 def _utc_days_ago(days):
@@ -167,6 +220,13 @@ def test_html_board_keeps_only_links_that_look_like_job_postings(monkeypatch):
         ("https://jobs.example.com/job/Toronto-AML-Investigator-ON/1002/", "AML Investigator"),
         ("https://jobs.example.com/job/Remote-QA-Engineer/1003/", "QA Engineer"),
     ]
+
+
+def test_html_board_listings_read_the_location_from_the_posting_link(monkeypatch):
+    listings = _fetch_page(monkeypatch, BOARD_HTML)
+
+    # The pages show no location, the links do; a slug with no region gives its first word
+    assert [j["location"] for j in listings] == ["Toronto, ON", "Toronto, ON", "Remote"]
 
 
 def test_html_board_listings_carry_no_age(monkeypatch):
