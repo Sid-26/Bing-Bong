@@ -7,6 +7,7 @@ from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 
 from http_client import StealthClient, jitter_sleep
+from utils import days_since, workday_posted_days
 
 logger = logging.getLogger(__name__)
 
@@ -25,9 +26,12 @@ def fetch_board_listings(
     proxy_url: str | None = None,
     facets: dict[str, list[str]] | None = None,
     search_text: str | None = None,
-) -> list[dict[str, str | None]]:
+) -> list[dict[str, str | int | None]]:
     """
-    Fetch raw job listings (url, title, location, workplace_type) once per board.
+    Fetch raw job listings (url, title, location, workplace_type, posted_days_ago) once
+    per board. posted_days_ago is the posting's age in whole UTC days when the listing
+    shows one (Greenhouse updated_at, Lever createdAt, Workday postedOn) and None
+    otherwise (generic HTML boards carry no date).
     Workday only (both ignored for other ATSs), so Workday filters before we do:
     facets: appliedFacets keyed by the URL parameter name, with a list of ids,
         e.g. {"locations": ["aea8255cf45601177996966c5aa70000"]}. Keys are tenant-specific
@@ -53,6 +57,7 @@ def fetch_board_listings(
                         "title": j.get("title"),
                         "location": (j.get("location") or {}).get("name"),
                         "workplace_type": None,
+                        "posted_days_ago": days_since(j.get("updated_at")),
                     }
                     for j in resp.json().get("jobs", [])
                     if j.get("absolute_url")
@@ -71,6 +76,7 @@ def fetch_board_listings(
                         "title": j.get("text"),
                         "location": (j.get("categories") or {}).get("location"),
                         "workplace_type": j.get("workplaceType"),
+                        "posted_days_ago": days_since(j.get("createdAt")),
                     }
                     for j in resp.json()
                     if j.get("hostedUrl")
@@ -86,7 +92,7 @@ def fetch_board_listings(
             jitter_sleep(0.8, 2.0)
 
             api_url = f"{parsed.scheme}://{host}/wday/cxs/{tenant}/{site}/jobs"
-            listings: list[dict[str, str | None]] = []
+            listings: list[dict[str, str | int | None]] = []
             total: int | None = None
 
             for page_num in range(max_pages):
@@ -127,6 +133,7 @@ def fetch_board_listings(
                                 "title": p.get("title"),
                                 "location": p.get("locationsText"),
                                 "workplace_type": None,
+                                "posted_days_ago": workday_posted_days(p.get("postedOn")),
                             }
                         )
 

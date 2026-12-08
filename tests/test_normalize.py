@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -61,6 +62,67 @@ def test_workday_defaults_to_no_facets_and_empty_search(monkeypatch):
     assert posts[0]["searchText"] == ""
 
 
+def _fetch_json(monkeypatch, url, payload):
+    """fetch_board_listings for a JSON board: the fake client answers every request with payload."""
+
+    class _JsonClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def request_with_backoff(self, method, request_url, **kwargs):
+            return SimpleNamespace(status_code=200, json=lambda: payload)
+
+    monkeypatch.setattr(normalize, "StealthClient", lambda proxy_url=None: _JsonClient())
+    monkeypatch.setattr(normalize, "jitter_sleep", lambda *_a, **_k: None)
+    return normalize.fetch_board_listings(url, max_pages=1)
+
+
+def _utc_days_ago(days):
+    return datetime.now(timezone.utc) - timedelta(days=days)
+
+
+def test_greenhouse_listing_age_comes_from_updated_at(monkeypatch):
+    jobs = {
+        "jobs": [
+            {"absolute_url": "https://job-boards.greenhouse.io/acme/jobs/1", "title": "A",
+             "updated_at": _utc_days_ago(2).isoformat()},
+            {"absolute_url": "https://job-boards.greenhouse.io/acme/jobs/2", "title": "B"},
+        ]
+    }
+
+    listings = _fetch_json(monkeypatch, "https://boards.greenhouse.io/acme", jobs)
+
+    assert [item["posted_days_ago"] for item in listings] == [2, None]
+
+
+def test_lever_listing_age_comes_from_created_at(monkeypatch):
+    created_ms = int(_utc_days_ago(5).timestamp() * 1000)
+    jobs = [
+        {"hostedUrl": "https://jobs.lever.co/pcc/1", "text": "A", "createdAt": created_ms},
+        {"hostedUrl": "https://jobs.lever.co/pcc/2", "text": "B"},
+    ]
+
+    listings = _fetch_json(monkeypatch, "https://jobs.lever.co/pcc", jobs)
+
+    assert [item["posted_days_ago"] for item in listings] == [5, None]
+
+
+def test_workday_listing_age_comes_from_posted_on_text(monkeypatch):
+    postings = [
+        {"externalPath": "/job/a", "title": "A", "postedOn": "Posted Today"},
+        {"externalPath": "/job/b", "title": "B", "postedOn": "Posted 6 Days Ago"},
+        {"externalPath": "/job/c", "title": "C", "postedOn": "Posted 30+ Days Ago"},
+        {"externalPath": "/job/d", "title": "D"},
+    ]
+
+    listings = _fetch_json(monkeypatch, WORKDAY_URL, {"total": 4, "jobPostings": postings})
+
+    assert [item["posted_days_ago"] for item in listings] == [0, 6, 30, None]
+
+
 def _fetch_page(monkeypatch, body, url=BOARD_URL, status=200):
     """fetch_board_listings for a plain HTML or XML page that the fake client returns."""
 
@@ -105,6 +167,13 @@ def test_html_board_keeps_only_links_that_look_like_job_postings(monkeypatch):
         ("https://jobs.example.com/job/Toronto-AML-Investigator-ON/1002/", "AML Investigator"),
         ("https://jobs.example.com/job/Remote-QA-Engineer/1003/", "QA Engineer"),
     ]
+
+
+def test_html_board_listings_carry_no_age(monkeypatch):
+    listings = _fetch_page(monkeypatch, BOARD_HTML)
+
+    # A plain HTML list shows no date, so these postings are aged from the posting page itself
+    assert listings and all(j.get("posted_days_ago") is None for j in listings)
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,6 @@
 import json
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import boto3
@@ -12,7 +12,15 @@ import db
 import handlers
 from db import DynamoJobStore
 from profiles import list_profile_ids, load_notify_settings, load_profile_config
-from utils import canonicalize_url, format_posted_date, hash_url
+from utils import (
+    canonicalize_url,
+    days_since,
+    format_posted_date,
+    hash_url,
+    posted_iso_date,
+    within_age_window,
+    workday_posted_days,
+)
 
 BUCKET = "job-scraper-config-test"
 ACME_URL = "https://boards.greenhouse.io/acme"
@@ -540,6 +548,214 @@ def test_load_notify_settings_returns_webhook_and_display_name(aws_env):
 )
 def test_format_posted_date(raw, expected):
     assert format_posted_date(raw) == expected
+
+
+TODAY = date(2026, 12, 7)
+NOV_30_NOON_MS = int(datetime(2026, 11, 30, 12, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+@pytest.mark.parametrize(
+    ("posted", "expected"),
+    [
+        ("2026-12-07", 0),
+        ("2026-12-05T08:30:00Z", 2),
+        (" 2026-11-30", 7),
+        ("2026-12-05T08:30:00.000+0000", 2),
+        # Days are counted on the UTC calendar, wherever the posting was dated
+        ("2026-12-06T23:30:00-05:00", 0),  # 04:30 UTC on the 7th
+        ("2026-12-07T01:00:00+09:00", 1),  # 16:00 UTC on the 6th
+        (NOV_30_NOON_MS, 7),  # Lever's createdAt: epoch milliseconds
+        ("2026-12-09", 0),  # dated ahead of us (clock skew)
+        ("2026-13-45", None),
+        ("December 5, 2026", None),
+        ("", None),
+        (None, None),
+        (True, None),
+        ([], None),
+    ],
+)
+def test_days_since(posted, expected):
+    assert days_since(posted, today=TODAY) == expected
+
+
+def test_days_since_counts_from_the_current_utc_date_by_default():
+    now = datetime.now(timezone.utc)
+    assert days_since(now.isoformat()) == 0
+    assert days_since((now - timedelta(days=3)).isoformat()) == 3
+
+
+@pytest.mark.parametrize(
+    ("posted", "expected"),
+    [
+        ("2026-12-05T08:30:00-05:00", "2026-12-05"),
+        (NOV_30_NOON_MS, "2026-11-30"),
+        ("soon", None),
+        (None, None),
+    ],
+)
+def test_posted_iso_date(posted, expected):
+    assert posted_iso_date(posted) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Posted Today", 0),
+        ("Posted Yesterday", 1),
+        ("Posted 3 Days Ago", 3),
+        ("Posted 1 Day Ago", 1),
+        ("Posted 30+ Days Ago", 30),  # at least this old
+        ("Posted recently", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_workday_posted_days(text, expected):
+    assert workday_posted_days(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("age_days", "max_age_days", "passes"),
+    [
+        (0, 7, True),
+        (7, 7, True),  # exactly the limit still counts
+        (8, 7, False),
+        (5, "7", True),  # a number saved as text
+        (8, "7", False),
+        (None, 7, True),  # no date: never dropped for age
+        (100, None, True),  # no limit set
+        (100, 0, True),
+        (100, -3, True),
+        (100, "soon", True),
+    ],
+)
+def test_within_age_window(age_days, max_age_days, passes):
+    assert within_age_window(age_days, max_age_days) is passes
+
+
+def _age_listing(n, days_ago):
+    return {
+        "url": f"{ACME_URL}/jobs/{n}",
+        "title": "Data Analyst",
+        "location": "Toronto, ON",
+        "workplace_type": None,
+        "posted_days_ago": days_ago,
+    }
+
+
+def _age_profile(env, profile_id="sid", **config):
+    _add_profile(
+        env,
+        profile_id,
+        {"title_keywords": ["data"], "location_keywords": ["toronto"], **config},
+        _boards(ACME_URL),
+    )
+
+
+def test_discover_drops_postings_older_than_max_age_days(aws_env, monkeypatch):
+    _age_profile(aws_env, max_age_days=7)
+    listings = [_age_listing(1, 0), _age_listing(2, 7), _age_listing(3, 8), _age_listing(4, None)]
+    monkeypatch.setattr(handlers, "fetch_board_listings", lambda *a, **kw: listings)
+
+    # 8 days old is out; the one that shows no age goes on to Stage 2, which has its date
+    assert handlers.discover_handler({}, None) == {"enqueued": 3, "errors": []}
+    queued = _queued_bodies(aws_env)
+    assert {b["url"] for b in queued} == {
+        f"{ACME_URL}/jobs/1",
+        f"{ACME_URL}/jobs/2",
+        f"{ACME_URL}/jobs/4",
+    }
+    # The limit travels with the message for Stage 2
+    assert all(b["profiles"][0]["max_age_days"] == 7 for b in queued)
+
+
+@pytest.mark.parametrize("config", [{}, {"max_age_days": 0}])
+def test_discover_keeps_every_age_without_a_limit(aws_env, monkeypatch, config):
+    _age_profile(aws_env, **config)
+    listings = [_age_listing(1, 0), _age_listing(2, 400), _age_listing(3, None)]
+    monkeypatch.setattr(handlers, "fetch_board_listings", lambda *a, **kw: listings)
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 3, "errors": []}
+
+
+def test_discover_age_limit_is_per_profile(aws_env, monkeypatch):
+    _age_profile(aws_env, "sid", max_age_days=7)
+    _age_profile(aws_env, "family")  # no limit
+    listings = [_age_listing(1, 2), _age_listing(2, 30)]
+    monkeypatch.setattr(handlers, "fetch_board_listings", lambda *a, **kw: listings)
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 2, "errors": []}
+    watchers = {b["url"]: {p["profile_id"] for p in b["profiles"]} for b in _queued_bodies(aws_env)}
+    assert watchers == {
+        f"{ACME_URL}/jobs/1": {"sid", "family"},
+        f"{ACME_URL}/jobs/2": {"family"},  # too old for sid only
+    }
+
+
+def _extract_posting(env, monkeypatch, posted_date, **watcher_extra):
+    """Run Extract for one posting dated posted_date; returns (stored row, alerts queued)."""
+    job_url = f"{ACME_URL}/jobs/101"
+    watcher = {
+        "profile_id": "sid",
+        "title_keywords": ["data"],
+        "blacklist": [],
+        "location_keywords": [],
+        "desc_keywords": [],
+        "seed_mode": False,
+        **watcher_extra,
+    }
+    monkeypatch.setattr(
+        handlers,
+        "extract_job",
+        lambda url, proxy_url=None, deadline=None: {
+            "method": "greenhouse_api",
+            "url": url,
+            "title": "Data Engineer",
+            "location": "Toronto, ON",
+            "posted_date": posted_date,
+            "description": "Python every day.",
+        },
+    )
+    body = {"company": "Acme", "url": job_url, "profiles": [watcher]}
+    handlers.extract_handler({"Records": [{"messageId": "m1", "body": json.dumps(body)}]}, None)
+
+    row = env["ddb"].Table("jobs-test").get_item(
+        Key={"url_hash": hash_url(canonicalize_url(job_url))}
+    )["Item"]
+    alerts = env["sqs"].receive_message(QueueUrl=env["discord_q"], MaxNumberOfMessages=10)
+    return row, alerts.get("Messages", [])
+
+
+def _iso_days_ago(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+
+
+@pytest.mark.parametrize(
+    ("days_ago", "alerted"),
+    [
+        (0, True),
+        (7, True),  # exactly the limit still counts
+        (8, False),
+        (None, True),  # undated postings are kept
+        ("sometime last week", True),  # a date we cannot read is the same as none
+    ],
+)
+def test_extract_applies_max_age_days_to_the_posting_date(aws_env, monkeypatch, days_ago, alerted):
+    posted = _iso_days_ago(days_ago) if isinstance(days_ago, int) else days_ago
+
+    row, alerts = _extract_posting(aws_env, monkeypatch, posted, max_age_days=7)
+
+    assert len(alerts) == (1 if alerted else 0)
+    assert row.get("matched_profiles", set()) == ({"sid"} if alerted else set())
+    # An old posting is still recorded as evaluated, so it is never fetched again
+    assert row["evaluated_profiles"] == {"sid"}
+
+
+def test_extract_message_queued_before_the_setting_existed_has_no_age_limit(aws_env, monkeypatch):
+    # Watchers already in the scrape queue at deploy time carry no max_age_days key
+    _row, alerts = _extract_posting(aws_env, monkeypatch, _iso_days_ago(400))
+
+    assert len(alerts) == 1
 
 
 def test_notify_embed_shows_posted_date_and_profile_name(aws_env, monkeypatch):

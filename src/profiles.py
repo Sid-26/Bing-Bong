@@ -14,7 +14,10 @@ logger = logging.getLogger(__name__)
 #                                      location_keywords, desc_keywords) plus
 #                                      discord_webhook_url, profile_name (label shown on
 #                                      alerts), active (default true), seed_mode (default
-#                                      false) and boards_file
+#                                      false), max_age_days and boards_file
+# max_age_days: only postings up to this many days old (UTC days, a posting of exactly
+# that age still counts) are alerted. Missing or 0 means no limit. Postings that show no
+# posting date are never dropped for age.
 # boards_file is a full S3 key from the bucket root (any folder), e.g.
 # "profiles/sid/boards.json" or "shared/tech.json". It holds the boards to scrape, grouped
 # by ATS. When a profile sets none, DEFAULT_BOARDS_FILE at the bucket root is used.
