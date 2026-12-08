@@ -14,20 +14,19 @@ env:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Same image and CPU architecture as the deployed Lambdas (free for public repos)
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.14"
-          cache: pip
-          cache-dependency-path: requirements-test.txt
-
-      - run: pip install -r requirements-test.txt
-
       # moto fakes DynamoDB, SQS and S3, so the tests need no AWS credentials
-      - run: python -m pytest -q
+      - run: >
+          docker run --rm
+          -e PYTHONDONTWRITEBYTECODE=1
+          --entrypoint sh
+          -v "$PWD":/work -w /work
+          public.ecr.aws/lambda/python:3.14
+          -c "pip install --no-cache-dir -r requirements-test.txt && python -m pytest -q -p no:cacheprovider"
 
   deploy:
     needs: test
