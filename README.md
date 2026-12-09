@@ -3,14 +3,14 @@
 [![CI/CD](https://github.com/Sid-26/job-alerts-pipeline/actions/workflows/ci.yml/badge.svg?branch=live)](https://github.com/Sid-26/job-alerts-pipeline/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-<!-- OPENING STATEMENT: write your intro here (why you built it and what it does, in a few sentences). -->
+I used to check sites like LinkedIn and other job boards and realized a lot of jobs are stale or fake. So I made a serverless pipeline that monitors real company job boards and sends me an alert as soon as there is a posting via a Discord webhook. This is scheduled to run every 15 minutes and give me filtered postings based on keywords; this was made primarily with AWS. It's called BingBong because of an inside joke with friends. 
 
-<!-- SCREENSHOT: add a Discord alert image here, e.g. ![Discord alert](docs/alert.png) -->
 <img src="./example.png" alt="Example Output" width="300">
 
-**Stack:** AWS Lambda (Python 3.14, arm64), SQS, DynamoDB, S3, EventBridge Scheduler, AWS SAM, GitHub Actions
 
-**Libraries:** `boto3`, `curl_cffi`, `beautifulsoup4`, `lxml`
+**Cloud:** Event-driven serverless pipeline (AWS Lambda on Python 3.14 / arm64, SQS, DynamoDB, S3, EventBridge Scheduler, CloudWatch Logs, AWS SAM, GitHub Actions)
+
+**Core Libraries:** `boto3`, `curl_cffi`, `beautifulsoup4`, `lxml`
 
 ## Contents
 
@@ -27,13 +27,14 @@
 
 ## Features
 
-- **Five kinds of job board:** Workday, Greenhouse, Lever, Oracle Recruiting Cloud, and SuccessFactors-style server-rendered pages (HTML or XML sitemaps). It reads each ATS's own JSON API where one exists instead of scraping rendered pages.
-- **Two-stage filtering:** a cheap pass on the board's listing (age, title, location) decides what is worth fetching, then a second pass on the full posting (adds the description keywords).
-- **Deduplicated alerts:** every posting is keyed by its canonical URL in DynamoDB, so you are alerted once per posting per profile, even across retries and redeliveries.
-- **Several profiles in one stack:** each profile has its own keywords, boards and Discord webhook. A board shared by profiles is fetched once.
-- **Policy lives in config, not code:** keywords, locations, the posting-age window, boards and the webhook are JSON files in S3 that are read on every run, so changing them needs no redeploy.
-- **Seed mode:** record everything that is currently open without alerting, so a new profile or board doesn't flood you with old postings.
-- **Resilient by default:** queues with dead-letter queues, bounded retries, backoff that honours `Retry-After`, and one broken board never stops the others.
+- **Direct ATS API ingestion:** Supports five board types (Workday, Greenhouse, Lever, Oracle Recruiting Cloud, and SuccessFactors / server-rendered HTML or XML sitemaps), querying internal JSON endpoints directly instead of running headless browsers.
+- **Two-stage filtering:** Runs a cheap Stage 1 pass on listing metadata (age, title, location) before fetching full job pages for Stage 2 description and strict location verification.
+- **O(1) deduplication and idempotent alerts:** Canonicalizes every URL and hashes it as a DynamoDB partition key so each posting is evaluated and alerted at most once per profile, even across SQS redeliveries.
+- **Multi-profile fan-out:** Supports multiple users with independent keywords, boards, and Discord webhooks on one shared stack, while fetching shared boards only once per cycle.
+- **Config-driven in S3:** Filter rules, age windows, board lists, and webhooks live in versioned S3 JSON files read on every run, so updates require zero redeploys.
+- **Seed mode:** Populates DynamoDB with currently open roles without firing Discord alerts when onboarding a new profile or company.
+- **Fault-isolated and backpressured:** Decoupled SQS queues with Dead-Letter Queues (DLQs), bounded Lambda concurrency, randomized scrape delays, and `Retry-After`-aware exponential backoff.
+- **Centralized observability:** Dedicated CloudWatch Log Groups per Lambda function with 14-day retention capture board fetch failures, ignored Workday facet keys, SQS batch errors, and extraction fallbacks.
 
 ## Architecture
 
@@ -55,6 +56,16 @@ flowchart LR
     SCH2["EventBridge Scheduler<br/>daily"] --> C["Cleanup Lambda"]
     C -- "delete old inactive rows" --> DB
 ```
+### Architecture Overview
+
+Instead of running a single monolithic scraper, the pipeline decouples discovery, extraction, notification, and retention across four zip-packaged AWS Lambda functions (256 MB RAM, Python 3.14, `arm64`) connected by SQS queues, DynamoDB, S3, and CloudWatch Logs.
+
+- **Discovery & Ingestion (Direct ATS APIs):** EventBridge Scheduler triggers the **Discover** Lambda every 15 minutes (3-minute flexible window). Discover reads active profile configs and board lists from a private S3 bucket, groups identical boards (same URL, Workday facets, and search text) so each endpoint is fetched once, and queries reverse-engineered/public ATS JSON APIs directly.
+- **Extraction & Anti-WAF (`curl_cffi`):** New postings flow through `ScrapeJobsQueue` with randomized delivery delays (up to 300 s) to smooth traffic spikes. The **Extract** Lambda (max concurrency 4) fetches full job details via `curl_cffi` impersonating Chrome's TLS fingerprint, falling back from ATS APIs to JSON-LD and visible DOM text, with jittered backoff and a hard 10-second pre-timeout deadline so cleanup bookkeeping always completes.
+- **Two-Stage Transformation (Compiled Regex):** Stage 1 filters listings by posting age, compiled word-boundary title/blacklist regexes, and location before queueing. Stage 2 re-validates the full extracted posting with strict location checks and optional description keyword matching.
+- **Load, Deduplication & Retention (O(1) DynamoDB):** Every posting is indexed in DynamoDB (`JobsTable`, provisioned 5 RCU / 5 WCU) by the SHA-256 hash of its canonicalized URL (tracking parameters stripped). Discover checks candidate URLs via `BatchGetItem` (100 keys per call) for O(1) per-key deduplication, Extract records `evaluated_profiles` and `matched_profiles`, and a daily **Cleanup** Lambda deletes inactive rows older than 14 days (capped at 500 deletes per run to stay within provisioned write capacity).
+- **Batched Delivery & Fault Isolation:** Matched roles land on `DiscordNotifyQueue`. The **Notify** Lambda (max concurrency 2, 30 s batching window) fetches each profile's webhook from S3, drops duplicates using `notified_profiles`, and posts up to 10 embeds per Discord webhook call. Poison messages route to `ScrapeJobsDLQ` (after 3 receives) or `DiscordNotifyDLQ` (after 5 receives) with 14-day retention.
+- **Observability & Logging (CloudWatch Logs):** Each of the four Lambda functions streams execution logs and stack traces to its own CloudWatch Log Group (`/aws/lambda/<function-name>`) with a 14-day retention policy to keep storage inside the free tier. Warning and exception logs surface failing career boards, silently ignored Workday facet keys, empty JS-shell responses, and SQS or Discord delivery errors without halting the rest of the pipeline.
 
 ### How a posting moves through the system
 
