@@ -5,8 +5,10 @@ import logging
 import os
 import random
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlparse
 
 import boto3
 from curl_cffi import requests as cffi_requests
@@ -14,9 +16,18 @@ from curl_cffi import requests as cffi_requests
 from db import DynamoJobStore
 from extract import extract_job
 from filters import find_keyword_hits, matches_location, matches_title
+from http_client import StealthClient
 from normalize import fetch_board_listings
-from profiles import load_active_profiles, load_notify_settings
-from utils import days_since, format_posted_date, within_age_window
+from profiles import load_active_profiles, load_notify_settings, load_scoring_settings
+from scoring import (
+    DEFAULT_MAX_PER_DAY,
+    DEFAULT_THRESHOLD,
+    MAX_DESCRIPTION_CHARS,
+    ScorerUnavailable,
+    build_score_embed,
+    score_posting,
+)
+from utils import days_since, format_posted_date, utc_now, within_age_window
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -151,6 +162,8 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
             "desc_keywords": prof.get("desc_keywords", []),
             "max_age_days": prof.get("max_age_days"),
             "seed_mode": seed_mode,
+            # Tells Extract to queue this profile's matches for the LLM scorer
+            "scoring": bool((prof.get("scoring") or {}).get("enabled")),
         }
 
         for entry in prof.get("companies", []):
@@ -329,6 +342,45 @@ def _build_embed(item: dict[str, Any], profile_name: str) -> dict[str, Any]:
     }
 
 
+def _queue_for_scoring(
+    sqs: Any, job: dict[str, Any], company: str, url_hash: str, profiles: list[dict[str, Any]]
+) -> None:
+    """
+    Save the description once to the postings bucket and queue one scoring message per
+    profile. The message carries what the scored alert shows, plus the description's key.
+    A posting without a description is not scored: there is nothing to judge it on.
+    """
+    description = (job.get("description") or "").strip()[:MAX_DESCRIPTION_CHARS]
+    if not description:
+        logger.warning("Not scoring %s: the posting has no description", job["url"])
+        return
+
+    description_key = f"descriptions/{url_hash}.txt"
+    boto3.client("s3").put_object(
+        Bucket=os.environ["POSTINGS_BUCKET"],
+        Key=description_key,
+        Body=description.encode("utf-8"),
+        ContentType="text/plain; charset=utf-8",
+    )
+    for prof in profiles:
+        sqs.send_message(
+            QueueUrl=os.environ["SCORE_QUEUE_URL"],
+            MessageBody=json.dumps(
+                {
+                    "profile_id": prof["profile_id"],
+                    "url_hash": url_hash,
+                    "company": company,
+                    "title": job.get("title") or "Untitled Role",
+                    "location": job.get("location") or job.get("workplace_type") or "Unspecified",
+                    "workplace_type": job.get("workplace_type"),
+                    "url": job["url"],
+                    "posted_date": job.get("posted_date"),
+                    "description_key": description_key,
+                }
+            ),
+        )
+
+
 def extract_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Triggered by ScrapeJobsQueue (SQS, BatchSize 1)."""
     sqs = _get_sqs()
@@ -382,6 +434,14 @@ def extract_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                         }
                     ),
                 )
+
+            # Scoring is extra: a failure here is logged and never fails the extraction
+            scoring_profiles = [p for p, _ in matches if p.get("scoring") and not p.get("seed_mode")]
+            if scoring_profiles:
+                try:
+                    _queue_for_scoring(sqs, job, msg["company"], url_hash, scoring_profiles)
+                except Exception as exc:
+                    logger.exception("Could not queue %s for scoring: %s", job["url"], exc)
         except Exception as exc:
             logger.exception("Extraction failed for record %s: %s", record["messageId"], exc)
             failures.append({"itemIdentifier": record["messageId"]})
@@ -481,3 +541,180 @@ def cleanup_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     deleted = store.delete_inactive_older_than(days, max_deletes=max_deletes)
     logger.info("Cleanup deleted %d inactive rows first seen over %d days ago", deleted, days)
     return {"deleted": deleted}
+
+
+# The scorer stops taking new messages this long before Lambda would stop it
+SCORE_DEADLINE_MARGIN_SECONDS = 30.0
+# A message whose profile is over its daily cap (or has no resumes yet) is put back with
+# this delay, as a new message, so waiting never counts towards the dead-letter limit
+SCORE_DEFER_SECONDS = 900
+
+
+def _gemini_api_key() -> str:
+    """The Gemini API key, from the SSM SecureString named by GEMINI_API_KEY_PARAM."""
+    name = os.environ["GEMINI_API_KEY_PARAM"]
+    try:
+        param = boto3.client("ssm").get_parameter(Name=name, WithDecryption=True)
+    except Exception as exc:
+        raise ScorerUnavailable(
+            f"Cannot read the Gemini API key from SSM parameter {name} ({exc.__class__.__name__})"
+        ) from exc
+    return param["Parameter"]["Value"]
+
+
+def _score_dry_run(event: dict[str, Any], deadline: float | None) -> dict[str, Any]:
+    """Score one posting URL for one profile and return the result. Writes and posts nothing."""
+    settings = load_scoring_settings(event["profile_id"])
+    job = extract_job(event["url"], deadline=deadline)
+    posting = {
+        "company": event.get("company") or urlparse(event["url"]).netloc,
+        "title": job.get("title"),
+        "location": job.get("location"),
+        "workplace_type": job.get("workplace_type"),
+        "description": job.get("description"),
+    }
+    with StealthClient(deadline=deadline) as client:
+        result = score_posting(settings, posting, _gemini_api_key(), client, model=event.get("model"))
+    result = {"url": event["url"], "title": job.get("title"), "location": job.get("location"), **result}
+    # Logged too, so an asynchronous invoke can read the result from the logs
+    logger.info("Dry run result: %s", json.dumps(result))
+    return result
+
+
+def score_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
+    """
+    Triggered every 15 minutes by EventBridge Scheduler. Takes messages from ScoreQueue one
+    at a time (up to SCORE_MAX_PER_RUN), scores each posting against the profile's resumes,
+    saves the score on the job row and posts it to the profile's scoring webhook when it
+    reaches the threshold. The regular alerts are not involved.
+
+    A message is deleted once it is done. It stays in the queue (and is retried by a later
+    run, then dead-lettered after 3 receives) when its scoring or its Discord post fails. A
+    saved score is reused on a retry, so Gemini is not asked twice. When Gemini or its key
+    is unavailable the run stops at once and leaves the message for the next run.
+
+    By hand: {"dry_run": true, "profile_id": "sid", "url": "<posting url>", "model": "<optional>"}
+    scores one posting and returns the result without writing or posting anything.
+    """
+    deadline = None
+    if context is not None:
+        deadline = (
+            time.monotonic()
+            + context.get_remaining_time_in_millis() / 1000
+            - SCORE_DEADLINE_MARGIN_SECONDS
+        )
+    if event.get("dry_run"):
+        return _score_dry_run(event, deadline)
+
+    sqs = _get_sqs()
+    store = _get_store()
+    s3 = boto3.client("s3")
+    queue_url = os.environ["SCORE_QUEUE_URL"]
+    bucket = os.environ["POSTINGS_BUCKET"]
+    max_per_run = int(os.environ.get("SCORE_MAX_PER_RUN", "10"))
+    spacing = float(os.environ.get("SCORE_SPACING_SECONDS", "4"))
+    today = datetime.now(timezone.utc).date().isoformat()
+
+    settings_cache: dict[str, dict[str, Any]] = {}
+    api_key: str | None = None
+    last_call = 0.0
+    seen: set[str] = set()
+    stats: Counter[str] = Counter()
+
+    def defer(msg: dict[str, Any], reason: str, level: int = logging.INFO) -> None:
+        sqs.send_message(QueueUrl=queue_url, MessageBody=msg["Body"], DelaySeconds=SCORE_DEFER_SECONDS)
+        sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+        logger.log(level, "Deferred a scoring message: %s", reason)
+        stats["deferred"] += 1
+
+    def before_gemini_call(profile_id: str) -> None:
+        """Space Gemini requests SCORE_SPACING_SECONDS apart and count each against the cap."""
+        nonlocal last_call
+        wait = spacing - (time.monotonic() - last_call)
+        if last_call and wait > 0:
+            time.sleep(wait)
+        last_call = time.monotonic()
+        store.use_score_quota(profile_id, today)
+
+    with StealthClient(deadline=deadline) as client:
+        for _ in range(max_per_run):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            messages = sqs.receive_message(
+                QueueUrl=queue_url, MaxNumberOfMessages=1, WaitTimeSeconds=0
+            ).get("Messages") or []
+            if not messages or messages[0]["MessageId"] in seen:
+                break  # empty, or only messages that already failed in this run are left
+            msg = messages[0]
+            seen.add(msg["MessageId"])
+            body: dict[str, Any] = {}
+            pid = None
+
+            try:
+                body = json.loads(msg["Body"])
+                pid, url_hash = body["profile_id"], body["url_hash"]
+                if pid not in settings_cache:
+                    settings_cache[pid] = load_scoring_settings(pid)
+                settings = settings_cache[pid]
+                if not settings.get("active", True) or not settings.get("enabled"):
+                    sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+                    stats["skipped"] += 1
+                    continue
+
+                saved, notified = store.get_score_state(url_hash, pid)
+                if notified:
+                    sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+                    stats["skipped"] += 1
+                    continue
+
+                if saved is None:
+                    if not settings.get("resumes"):
+                        defer(msg, f"profile {pid} has no resumes in S3", logging.WARNING)
+                        continue
+                    cap = int(settings.get("max_per_day", DEFAULT_MAX_PER_DAY))
+                    if store.score_quota_used(pid, today) >= cap:
+                        defer(msg, f"profile {pid} reached its daily cap of {cap}")
+                        continue
+
+                    description = s3.get_object(Bucket=bucket, Key=body["description_key"])["Body"].read()
+                    if api_key is None:
+                        api_key = _gemini_api_key()
+                    result = score_posting(
+                        settings,
+                        {**body, "description": description.decode("utf-8", errors="replace")},
+                        api_key,
+                        client,
+                        on_call=lambda: before_gemini_call(pid),
+                    )
+                    saved = {**result, "scored_at": utc_now()}
+                    store.save_score(url_hash, pid, saved)
+                    stats["scored"] += 1
+
+                if saved["total"] >= int(settings.get("threshold", DEFAULT_THRESHOLD)):
+                    webhook = settings.get("webhook_url")
+                    if not webhook:
+                        logger.warning("Profile %s has no scoring webhook_url; not posting", pid)
+                    else:
+                        embed = build_score_embed(body, saved, settings["profile_name"])
+                        resp = cffi_requests.post(webhook, json={"embeds": [embed]}, timeout=10)
+                        if resp.status_code not in (200, 204):
+                            raise RuntimeError(f"Discord returned HTTP {resp.status_code}")
+                        store.mark_score_notified(url_hash, pid)
+                        stats["posted"] += 1
+
+                sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=msg["ReceiptHandle"])
+            except ScorerUnavailable as exc:
+                # Nothing is wrong with this posting: put it back without using up a retry
+                logger.error("Scoring stopped for this run: %s", exc)
+                defer(msg, "the scorer is unavailable")
+                stats["stopped"] += 1
+                break
+            except Exception as exc:
+                # ScoringError (an unusable answer twice), an unreadable config or description,
+                # or a failed Discord post: the message stays, and SQS dead-letters it after
+                # 3 receives
+                logger.exception("Scoring failed for %s (profile %s): %s", body.get("url"), pid, exc)
+                stats["failed"] += 1
+
+    logger.info("Scorer run: %s", dict(stats))
+    return dict(stats)
