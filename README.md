@@ -35,7 +35,7 @@ I used to check sites like LinkedIn and other job boards and realized a lot of j
 - **Multi-profile fan-out:** Supports multiple users with independent keywords, boards, and Discord webhooks on one shared stack, while fetching shared boards only once per cycle.
 - **Config-driven in S3:** Filter rules, age windows, board lists, and webhooks live in versioned S3 JSON files read on every run, so updates require zero redeploys.
 - **Seed mode:** Populates DynamoDB with currently open roles without firing Discord alerts when onboarding a new profile or company.
-- **LLM fit scoring (optional):** A scheduled scorer sends each matched posting and the profile's resumes to Gemini in one call, gets 0-100 sub-scores back as schema-checked JSON, adds deterministic location and work-mode scores from the profile's ranked preferences, and posts postings at or above a threshold to a second Discord channel. A daily cap per profile bounds the cost, and the regular alerts never depend on it.
+- **LLM fit scoring (optional):** A scheduled scorer sends each matched posting and the profile's resumes to Gemini in one call, gets 0-100 sub-scores back as schema-checked JSON, adds deterministic location, work-mode and years-of-experience scores from the profile's preferences, and posts postings at or above a threshold to a second Discord channel. A daily cap per profile bounds the cost, and the regular alerts never depend on it.
 - **Fault-isolated and backpressured:** Decoupled SQS queues with Dead-Letter Queues (DLQs), bounded Lambda concurrency, randomized scrape delays, and `Retry-After`-aware exponential backoff.
 - **Centralized observability:** Dedicated CloudWatch Log Groups per Lambda function with 14-day retention capture board fetch failures, ignored Workday facet keys, SQS batch errors, and extraction fallbacks.
 
@@ -163,7 +163,7 @@ Each row is metadata only, with no description stored (the scorer reads descript
 | `notified_profiles`, `last_notified_at` | profiles whose Discord alert was delivered |
 | `first_seen_at`, `last_seen_at`, `content_hash` | bookkeeping |
 | `is_active` | `true` when the row is created; set to `false` when extraction fails on its last attempt, so the posting is never retried |
-| `scores.<profile_id>` | the scorer's result for that profile: `total`, `label`, best `resume`, `sub` scores, `model`, `scored_at` and the facts the model read (work mode, office days, salary, seniority) |
+| `scores.<profile_id>` | the scorer's result for that profile: `total`, `label`, best `resume`, `sub` scores, `model`, `scored_at` and the facts the model read (work mode, office days, years of experience asked, salary, seniority) |
 | `score_notified_profiles`, `last_score_notified_at` | profiles whose scored alert was delivered |
 
 Scoring never changes `is_active`. The scorer's daily counters are rows keyed `#score-quota#<profile>#<date>`, written inactive so Cleanup removes them.
@@ -315,7 +315,7 @@ Add a `scoring` block to a profile's `config.json` and put one or more resumes i
   "webhook_url": "https://discord.com/api/webhooks/<id>/<token>",
   "threshold": 70,
   "max_per_day": 100,
-  "weights": { "skills": 30, "experience": 20, "role": 15, "education": 5, "location": 15, "work_mode": 15 },
+  "weights": { "skills": 25, "experience": 10, "role": 15, "education": 5, "location": 15, "work_mode": 10, "yoe": 20 },
   "preferences": {
     "locations": [
       { "match": ["remote"], "score": 100 },
@@ -326,6 +326,12 @@ Add a `scoring` block to a profile's `config.json` and put one or more resumes i
     ],
     "other_location_score": 30,
     "work_mode": { "remote": 100, "hybrid_max": 90, "hybrid_day_penalty": 5, "hybrid_unknown_days": 80, "onsite": 50, "unknown": 60 },
+    "yoe": {
+      "scores": { "0": 100, "1": 100, "2": 80, "3": 45 },
+      "more_score": 10,
+      "unknown_years": 0,
+      "cap": { "min_years": 4, "max_total": 60 }
+    },
     "notes": "Junior and new-grad roles."
   }
 }
@@ -338,13 +344,14 @@ Add a `scoring` block to a profile's `config.json` and put one or more resumes i
 | `webhook_url` | none | Where scored alerts go: a separate channel from `discord_webhook_url`. Without one, scores are saved and nothing is posted. |
 | `threshold` | 70 | Post when the weighted total is at least this. Lower totals are saved only. |
 | `max_per_day` | 100 | Gemini calls per UTC day for this profile. Postings past the cap wait for the next day. |
-| `weights` | as above | Relative weights of the six sub-scores; they do not need to add up to 100. |
+| `weights` | skills 30, experience 20, role 15, education 5, location 15, work_mode 15, yoe 0 | Relative weights of the seven sub-scores; they do not need to add up to 100. `yoe` counts only once you give it a weight. |
 | `preferences.locations` | none | Ranked places. Each place the posting names is matched as whole words and the best entry wins; longer words win over shorter ones inside them, so "Greater Toronto Area" counts as the GTA entry. A remote posting takes the entry that lists `remote`. |
 | `preferences.other_location_score` | 30 | Location score when nothing matches. |
 | `preferences.work_mode` | as above | Remote, onsite and unknown scores. Hybrid scores `hybrid_max` minus `hybrid_day_penalty` for each office day after the first (never below `onsite`), or `hybrid_unknown_days` when the posting gives no number. |
+| `preferences.yoe` | `scores` 0-1 years 100, 2 years 80, 3 years 45; `more_score` 10; `unknown_years` 0; no `cap` | The years of experience the posting explicitly asks for, scored from your own table. `scores` maps a number of years to a score (a year between two entries takes the lower one), `more_score` applies above the highest listed year, and a posting that states no years counts as `unknown_years`. The optional `cap` limits the total to `max_total` when the posting asks for `min_years` or more, so such a posting can never reach the threshold. |
 | `preferences.notes` | none | Text the model reads when judging role fit. |
 
-**How a score is made.** One Gemini call per posting and profile covers all of the profile's resumes. The model returns, as JSON checked against a schema, four 0-100 scores per resume (skills, experience, role, education) with up to 3 strengths and gaps, plus facts about the posting (work mode, office days, places, seniority, salary). It never scores location or work mode: Python scores those from your preferences, so the ranking is exact. Each resume's total is the weighted average of its six scores, and the best resume's total is the posting's score. Labels: 85+ excellent, 70+ good, 55+ fair, otherwise weak.
+**How a score is made.** One Gemini call per posting and profile covers all of the profile's resumes. The model returns, as JSON checked against a schema, four 0-100 scores per resume (skills, experience, role, education) with up to 3 strengths and gaps, plus facts about the posting (work mode, office days, places, seniority, the years of experience it asks for, salary). It never scores location, work mode or years: Python scores those from your preferences, so the ranking is exact. Each resume's total is the weighted average of its seven scores, lowered to the `yoe` cap when one applies, and the best resume's total is the posting's score. Labels: 85+ excellent, 70+ good, 55+ fair, otherwise weak.
 
 **Cost.** About 3,500 input and 600 output tokens per posting. At Gemini 3.8 Flash's prices ($0.75 / $3.75 per million tokens until the end of 2026, then $1.50 / $7.50) that is $0.003 to $0.006 a posting, a few dollars a month at 30 postings a day. `max_per_day` caps the worst case.
 

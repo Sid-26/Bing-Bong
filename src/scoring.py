@@ -19,19 +19,24 @@ GEMINI_TIMEOUT_SECONDS = 90
 GEMINI_MAX_OUTPUT_TOKENS = 8192  # includes thinking tokens
 
 RESUME_DIMENSIONS = ("skills", "experience", "role", "education")
-PREFERENCE_DIMENSIONS = ("location", "work_mode")
+PREFERENCE_DIMENSIONS = ("location", "work_mode", "yoe")
 WORK_MODES = ("remote", "hybrid", "onsite", "unknown")
 SENIORITIES = ("intern", "junior", "intermediate", "senior", "lead", "unknown")
 
 # Used only for settings a profile's config leaves out; the config is where these are tuned
 DEFAULT_WEIGHTS = {
     "skills": 30, "experience": 20, "role": 15, "education": 5, "location": 15, "work_mode": 15,
+    "yoe": 0,  # years of experience counts only once a profile's weights give it a weight
 }
 DEFAULT_WORK_MODE_SCORES = {
     "remote": 100, "hybrid_max": 90, "hybrid_day_penalty": 5, "hybrid_unknown_days": 80,
     "onsite": 50, "unknown": 60,
 }
 DEFAULT_OTHER_LOCATION_SCORE = 30
+# Years of experience a posting asks for -> score. More years than the highest one listed get
+# more_score, and a posting that states no years counts as unknown_years.
+DEFAULT_YOE = {"scores": {"0": 100, "1": 100, "2": 80, "3": 45}, "more_score": 10, "unknown_years": 0}
+MAX_YEARS = 40
 DEFAULT_THRESHOLD = 70
 DEFAULT_MAX_PER_DAY = 100
 
@@ -62,6 +67,7 @@ Also report facts about the posting itself. Do not score them:
 - office_days_per_week: the in-office days per week a hybrid posting states (0 to 5), otherwise null.
 - locations: the cities or regions the role can be based in, as written. Empty when none are stated.
 - seniority: intern, junior, intermediate, senior, lead or unknown.
+- years_experience_min: the fewest years of professional experience the posting explicitly asks for, as an integer. For a range take the lower number ("3-5 years" is 3). When several different amounts are written, give the largest. Count only years that are written: never infer them from the title, seniority words or the duties. null when the posting states no years.
 - salary: the pay range as written, or null.
 - tags: up to 5 short keywords for the role's main technologies or focus.
 
@@ -89,10 +95,14 @@ def response_schema(resume_ids: list[str]) -> dict[str, Any]:
                     "office_days_per_week": {"type": ["integer", "null"], "minimum": 0, "maximum": 5},
                     "locations": {"type": "array", "items": {"type": "string"}, "maxItems": 10},
                     "seniority": {"type": "string", "enum": list(SENIORITIES)},
+                    "years_experience_min": {"type": ["integer", "null"], "minimum": 0, "maximum": MAX_YEARS},
                     "salary": {"type": ["string", "null"]},
                     "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
                 },
-                "required": ["work_mode", "office_days_per_week", "locations", "seniority", "salary", "tags"],
+                "required": [
+                    "work_mode", "office_days_per_week", "locations", "seniority",
+                    "years_experience_min", "salary", "tags",
+                ],
             },
             "resumes": {
                 "type": "array",
@@ -205,6 +215,11 @@ def validate(raw: Any, resume_ids: list[str]) -> dict[str, Any]:
     seniority = str(posting.get("seniority") or "unknown").strip().lower()
     if seniority not in SENIORITIES:
         seniority = "unknown"
+    years = posting.get("years_experience_min")
+    if isinstance(years, float) and years.is_integer():
+        years = int(years)
+    if isinstance(years, bool) or not isinstance(years, int) or not 0 <= years <= MAX_YEARS:
+        years = None
     salary = str(posting.get("salary") or "").strip() or None
 
     resumes: dict[str, dict[str, Any]] = {}
@@ -226,6 +241,7 @@ def validate(raw: Any, resume_ids: list[str]) -> dict[str, Any]:
             "office_days_per_week": days,
             "locations": _short_list(posting.get("locations"), 10),
             "seniority": seniority,
+            "years_experience_min": years,
             "salary": salary,
             "tags": _short_list(posting.get("tags"), 5),
         },
@@ -295,6 +311,61 @@ def work_mode_score(preferences: dict[str, Any], work_mode: str, office_days: in
     return int(scores["unknown"])
 
 
+def _int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _yoe_settings(preferences: dict[str, Any]) -> dict[str, Any]:
+    return {**DEFAULT_YOE, **(preferences.get("yoe") or {})}
+
+
+def _effective_years(settings: dict[str, Any], years: int | None) -> int:
+    """The years used for scoring: those the posting states, else unknown_years (0 by default)."""
+    if years is not None:
+        return years
+    return max(0, _int(settings.get("unknown_years"), 0))
+
+
+def yoe_score(preferences: dict[str, Any], years: int | None) -> int:
+    """
+    Score the years of experience a posting asks for from preferences.yoe.scores
+    ({"0": 100, "1": 100, ...}). The entry for the largest listed year at or below the
+    posting's years applies, and more years than the highest listed get more_score.
+    """
+    settings = _yoe_settings(preferences)
+    wanted = _effective_years(settings, years)
+    table: dict[int, int] = {}
+    for key, value in (settings.get("scores") or {}).items():
+        try:
+            table[int(key)] = int(value)
+        except (TypeError, ValueError):
+            continue
+    more = _int(settings.get("more_score"), DEFAULT_YOE["more_score"])
+    if not table or wanted > max(table):
+        return more
+    eligible = [year for year in table if year <= wanted]
+    return table[max(eligible)] if eligible else table[min(table)]
+
+
+def yoe_cap(preferences: dict[str, Any], years: int | None) -> int | None:
+    """
+    The highest total allowed for a posting asking this many years, from
+    preferences.yoe.cap ({"min_years": 4, "max_total": 60}), or None when no cap applies.
+    """
+    settings = _yoe_settings(preferences)
+    cap = settings.get("cap")
+    if not isinstance(cap, dict):
+        return None
+    try:
+        min_years, max_total = int(cap["min_years"]), int(cap["max_total"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return max_total if _effective_years(settings, years) >= min_years else None
+
+
 def weighted_total(weights: dict[str, Any], sub: dict[str, int]) -> int:
     """Weighted average of the sub-scores, 0 to 100. Weights are relative, so they need not sum to 100."""
     used = {dim: max(0.0, float(weights.get(dim, 0))) for dim in sub}
@@ -361,14 +432,32 @@ def score_posting(
         preferences, facts["work_mode"], [*facts["locations"], posting.get("location") or ""]
     )
     mode_score = work_mode_score(preferences, facts["work_mode"], facts["office_days_per_week"])
+    years = facts["years_experience_min"]
+    years_score = yoe_score(preferences, years)
+    cap = yoe_cap(preferences, years)
     weights = {**DEFAULT_WEIGHTS, **(settings.get("weights") or {})}
 
     best: dict[str, Any] | None = None
     for rid, scores in answer["resumes"].items():
-        sub = {**{dim: scores[dim] for dim in RESUME_DIMENSIONS}, "location": loc_score, "work_mode": mode_score}
+        sub = {
+            **{dim: scores[dim] for dim in RESUME_DIMENSIONS},
+            "location": loc_score,
+            "work_mode": mode_score,
+            "yoe": years_score,
+        }
         total = weighted_total(weights, sub)
+        capped = cap is not None and total > cap
+        if capped:
+            total = cap
         if best is None or total > best["total"]:
-            best = {"total": total, "resume": rid, "sub": sub, "strengths": scores["strengths"], "gaps": scores["gaps"]}
+            best = {
+                "total": total,
+                "resume": rid,
+                "sub": sub,
+                "yoe_capped": capped,
+                "strengths": scores["strengths"],
+                "gaps": scores["gaps"],
+            }
     assert best is not None
 
     return {
@@ -379,6 +468,7 @@ def score_posting(
         "office_days_per_week": facts["office_days_per_week"],
         "location_match": loc_match,
         "seniority": facts["seniority"],
+        "years_experience_min": years,
         "salary": facts["salary"],
         "tags": facts["tags"],
     }
@@ -408,6 +498,9 @@ def build_score_embed(item: dict[str, Any], result: dict[str, Any], profile_name
         fields.append({"name": "Salary", "value": str(result["salary"])[:250], "inline": True})
     if result.get("seniority") and result["seniority"] != "unknown":
         fields.append({"name": "Seniority", "value": result["seniority"].title(), "inline": True})
+    years = result.get("years_experience_min")
+    if years is not None:
+        fields.append({"name": "Experience asked", "value": f"{years} year{'s' if years != 1 else ''}", "inline": True})
     posted = format_posted_date(item.get("posted_date"))
     if posted:
         fields.append({"name": "Posted", "value": posted, "inline": True})
@@ -415,15 +508,20 @@ def build_score_embed(item: dict[str, Any], result: dict[str, Any], profile_name
         fields.append({"name": "Strengths", "value": "\n".join(f"• {s}" for s in result["strengths"])[:1000]})
     if result.get("gaps"):
         fields.append({"name": "Gaps", "value": "\n".join(f"• {g}" for g in result["gaps"][:2])[:1000]})
-    fields.append(
-        {
-            "name": "Scores",
-            "value": (
-                f"Skills {sub.get('skills')} · Exp {sub.get('experience')} · Role {sub.get('role')} · "
-                f"Edu {sub.get('education')} · Location {sub.get('location')} · Mode {sub.get('work_mode')}"
-            ),
-        }
-    )
+    parts = [
+        f"Skills {sub.get('skills')}",
+        f"Exp {sub.get('experience')}",
+        f"Role {sub.get('role')}",
+        f"Edu {sub.get('education')}",
+        f"Location {sub.get('location')}",
+        f"Mode {sub.get('work_mode')}",
+    ]
+    if "yoe" in sub:  # scores saved before years of experience existed have none
+        parts.append(f"YOE {sub['yoe']}")
+    scores_text = " · ".join(parts)
+    if result.get("yoe_capped"):
+        scores_text += "\nTotal capped: the posting asks for more years than you target"
+    fields.append({"name": "Scores", "value": scores_text})
 
     return {
         "title": f"{item.get('company')} - {item.get('title')}"[:250],

@@ -21,6 +21,8 @@ from scoring import (
     validate,
     weighted_total,
     work_mode_score,
+    yoe_cap,
+    yoe_score,
 )
 from utils import canonicalize_url, hash_url
 
@@ -48,7 +50,7 @@ PREFERENCES = {
 }
 
 
-def _answer(work_mode="hybrid", days=2, locations=("Toronto, ON",), **resume_scores):
+def _answer(work_mode="hybrid", days=2, locations=("Toronto, ON",), years=None, **resume_scores):
     """A model answer in the response schema's shape. resume_scores: id -> (skills, exp, role, edu)."""
     resume_scores = resume_scores or {"swe": (80, 70, 80, 90)}
     return {
@@ -57,6 +59,7 @@ def _answer(work_mode="hybrid", days=2, locations=("Toronto, ON",), **resume_sco
             "office_days_per_week": days,
             "locations": list(locations),
             "seniority": "junior",
+            "years_experience_min": years,
             "salary": "$80,000 - $95,000",
             "tags": ["python", "aws"],
         },
@@ -147,6 +150,49 @@ def test_work_mode_score_defaults_when_the_config_has_none():
     assert work_mode_score({}, "onsite", None) == 50
 
 
+@pytest.mark.parametrize(
+    ("years", "expected"),
+    [(0, 100), (1, 100), (2, 80), (3, 45), (4, 10), (9, 10), (None, 100)],  # none stated counts as 0
+)
+def test_yoe_score_default_table(years, expected):
+    assert yoe_score(PREFERENCES, years) == expected
+
+
+@pytest.mark.parametrize(
+    ("yoe", "years", "expected"),
+    [
+        ({"scores": {"0": 100, "2": 80}}, 1, 100),  # between entries: the one below
+        ({"scores": {"2": 80, "3": 40}}, 0, 80),  # fewer years than the lowest entry: the lowest
+        ({"scores": {"0": 100}, "more_score": 5}, 1, 5),  # past the highest entry: more_score
+        ({"scores": {}, "more_score": 7}, 0, 7),
+        ({"scores": {"x": 1, "0": 90}}, 0, 90),  # unreadable entries are skipped
+        ({"unknown_years": 3}, None, 45),  # no years stated counts as unknown_years
+    ],
+)
+def test_yoe_score_uses_the_configured_table(yoe, years, expected):
+    assert yoe_score({"yoe": yoe}, years) == expected
+
+
+CAP = {"cap": {"min_years": 4, "max_total": 60}}
+
+
+@pytest.mark.parametrize(
+    ("yoe", "years", "expected"),
+    [
+        ({}, 9, None),  # no cap configured
+        (CAP, 3, None),
+        (CAP, 4, 60),
+        (CAP, 9, 60),
+        (CAP, None, None),  # none stated counts as 0 years
+        ({**CAP, "unknown_years": 5}, None, 60),
+        ({"cap": {"min_years": "x", "max_total": 60}}, 9, None),  # an unreadable cap is ignored
+        ({"cap": "60"}, 9, None),
+    ],
+)
+def test_yoe_cap(yoe, years, expected):
+    assert yoe_cap({"yoe": yoe}, years) == expected
+
+
 # ---- validating the model's answer ----
 
 
@@ -190,6 +236,22 @@ def test_validate_trims_long_lists():
     out = validate(raw, ["swe"])
     assert out["resumes"]["swe"]["strengths"] == ["a", "b", "c"]
     assert out["posting"]["tags"] == list("abcde")
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(0, 0), (3, 3), (3.0, 3), (2.5, None), (None, None), ("3", None), (True, None), (-1, None), (41, None)],
+)
+def test_validate_normalizes_the_years_asked(value, expected):
+    raw = _answer()
+    raw["posting"]["years_experience_min"] = value
+    assert validate(raw, ["swe"])["posting"]["years_experience_min"] == expected
+
+
+def test_validate_treats_missing_years_as_not_stated():
+    raw = _answer()
+    del raw["posting"]["years_experience_min"]
+    assert validate(raw, ["swe"])["posting"]["years_experience_min"] is None
 
 
 # ---- the Gemini request ----
@@ -280,6 +342,12 @@ def test_response_schema_lists_the_resume_ids():
     assert set(item["required"]) >= {"skills", "experience", "role", "education"}
 
 
+def test_response_schema_asks_for_the_years():
+    posting = response_schema(["swe"])["properties"]["posting"]
+    assert posting["properties"]["years_experience_min"]["type"] == ["integer", "null"]
+    assert "years_experience_min" in posting["required"]
+
+
 @pytest.mark.parametrize(
     ("response", "error"),
     [
@@ -317,8 +385,8 @@ def test_score_posting_picks_the_best_resume_and_adds_the_preferences():
 
     assert result["resume"] == "swe"
     assert result["sub"] == {"skills": 90, "experience": 80, "role": 90, "education": 90,
-                             "location": 90, "work_mode": 85}
-    # (30*90 + 20*80 + 15*90 + 5*90 + 15*90 + 15*85) / 100
+                             "location": 90, "work_mode": 85, "yoe": 100}
+    # (30*90 + 20*80 + 15*90 + 5*90 + 15*90 + 15*85) / 100. The yoe weight defaults to 0.
     assert result["total"] == 87
     assert result["label"] == "EXCELLENT MATCH"
     assert result["location_match"] == "Toronto, ON"
@@ -332,6 +400,44 @@ def test_score_posting_uses_the_configured_weights():
                             "location": 0, "work_mode": 0}}
     client = FakeClient(_gemini_response(_answer(swe=(42, 100, 100, 100))))
     assert score_posting(settings, POSTING, "k", client)["total"] == 42
+
+
+YEARS_ONLY = {"skills": 1, "experience": 0, "role": 0, "education": 0, "location": 0, "work_mode": 0, "yoe": 1}
+
+
+@pytest.mark.parametrize(
+    ("years", "yoe", "total"),
+    [(None, 100, 100), (0, 100, 100), (2, 80, 90), (4, 10, 55), (9, 10, 55)],
+)
+def test_score_posting_counts_the_years_asked(years, yoe, total):
+    settings = {**SETTINGS, "resumes": {"swe": "x"}, "weights": YEARS_ONLY}
+    client = FakeClient(_gemini_response(_answer(years=years, swe=(100, 0, 0, 0))))
+
+    result = score_posting(settings, POSTING, "k", client)
+
+    assert result["sub"]["yoe"] == yoe
+    assert result["total"] == total  # (skills 100 + yoe) / 2
+    assert result["years_experience_min"] == years
+    assert result["yoe_capped"] is False
+
+
+def test_score_posting_caps_the_total_when_many_years_are_asked():
+    prefs = {**PREFERENCES, "yoe": CAP}
+    # Only skills count, so without the cap a posting would total exactly the skills score
+    settings = {**SETTINGS, "resumes": {"swe": "x"}, "preferences": prefs, "weights": {**YEARS_ONLY, "yoe": 0}}
+
+    def run(years, skills):
+        client = FakeClient(_gemini_response(_answer(years=years, swe=(skills, 0, 0, 0))))
+        return score_posting(settings, POSTING, "k", client)
+
+    capped = run(5, 100)
+    assert (capped["total"], capped["yoe_capped"], capped["label"]) == (60, True, "FAIR MATCH")
+    assert capped["sub"]["skills"] == 100  # the sub-scores are not changed
+
+    assert (run(3, 100)["total"], run(3, 100)["yoe_capped"]) == (100, False)
+    assert (run(None, 100)["total"], run(None, 100)["yoe_capped"]) == (100, False)
+    # A cap never raises a total
+    assert (run(6, 20)["total"], run(6, 20)["yoe_capped"]) == (20, False)
 
 
 def test_score_posting_model_override():
@@ -391,7 +497,31 @@ def test_score_embed():
     assert fields["Posted"] == "2026-12-08"
     assert fields["Gaps"] == "• x\n• y"  # two at most
     assert "Skills 85" in fields["Scores"] and "Mode 85" in fields["Scores"]
+    assert "YOE" not in fields["Scores"]  # a score saved before years existed has none
+    assert "Experience asked" not in fields
     assert embed["footer"]["text"] == "Profile: Sid · gemini-3.8-flash"
+
+
+def test_score_embed_shows_the_years_asked_and_the_cap():
+    item = {"company": "Acme", "title": "Dev", "url": JOB_URL, "location": "Toronto, ON"}
+    result = {
+        "total": 60, "resume": "swe", "model": "m", "work_mode": "unknown", "office_days_per_week": None,
+        "location_match": None, "seniority": "unknown", "salary": None, "tags": [], "strengths": [],
+        "gaps": [], "years_experience_min": 5, "yoe_capped": True,
+        "sub": {"skills": 100, "experience": 0, "role": 0, "education": 0, "location": 90,
+                "work_mode": 60, "yoe": 10},
+    }
+
+    fields = {f["name"]: f["value"] for f in build_score_embed(item, result, "Sid")["fields"]}
+    assert fields["Experience asked"] == "5 years"
+    assert "YOE 10" in fields["Scores"] and "capped" in fields["Scores"]
+
+    fields = {
+        f["name"]: f["value"]
+        for f in build_score_embed(item, {**result, "years_experience_min": 1, "yoe_capped": False}, "Sid")["fields"]
+    }
+    assert fields["Experience asked"] == "1 year"
+    assert "capped" not in fields["Scores"]
 
 
 def test_score_embed_without_optional_facts():
