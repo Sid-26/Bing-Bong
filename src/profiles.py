@@ -26,9 +26,10 @@ logger = logging.getLogger(__name__)
 # profile's filters are scored against its resumes and the ones at or above the threshold
 # go to a second webhook; the regular alerts are unchanged. Keys: enabled, model,
 # webhook_url, threshold (0-100), max_per_day (LLM calls per UTC day), weights (skills,
-# experience, role, education, location, work_mode) and preferences: locations (a ranked
+# experience, role, education, location, work_mode, yoe) and preferences: locations (a ranked
 # list of {"match": [words], "score": n}), other_location_score, work_mode (remote,
-# hybrid_max, hybrid_day_penalty, hybrid_unknown_days, onsite, unknown) and notes (text the
+# hybrid_max, hybrid_day_penalty, hybrid_unknown_days, onsite, unknown), yoe (scores: years
+# -> score, more_score, unknown_years, cap: {min_years, max_total}) and notes (text the
 # model reads when judging role fit). Resumes are the .md and .txt files in
 # profiles/<profile_id>/resumes/; a resume's id is its file name without the extension.
 PROFILES_PREFIX = "profiles/"
