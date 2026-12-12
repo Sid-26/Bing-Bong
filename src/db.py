@@ -4,6 +4,7 @@ import os
 import random
 import time
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any
 from utils import utc_now, canonicalize_url, hash_url, content_hash
 
@@ -15,6 +16,13 @@ from botocore.exceptions import ClientError
 #   True  = waiting for the cron job
 #   False = processed (by the cron, whether it succeeded or failed) or extraction failed
 # It never goes back to True. The cleanup job deletes False rows once they are old enough.
+
+# LLM scores live in their own fields and never touch is_active:
+#   scores.<profile_id>      the saved result of one scoring run for that profile
+#   score_notified_profiles  profiles whose scored alert Discord has accepted
+# The scorer's daily counters are rows keyed "#score-quota#<profile>#<UTC date>". They are
+# written inactive with a first_seen_at, so the cleanup job deletes them like any old row.
+SCORE_QUOTA_PREFIX = "#score-quota#"
 
 # BatchGetItem hands back UnprocessedKeys when the table is throttled. Retry with
 # exponential backoff and give up after this many calls instead of hammering the table.
@@ -252,3 +260,78 @@ class DynamoJobStore:
             if "LastEvaluatedKey" not in resp:
                 return deleted
             scan_kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+    def get_score_state(self, url_hash: str, profile_id: str) -> tuple[dict[str, Any] | None, bool]:
+        """(this profile's saved score or None, whether its scored alert was already sent)."""
+        item = self.table.get_item(
+            Key={"url_hash": url_hash},
+            ProjectionExpression="scores, score_notified_profiles",
+        ).get("Item") or {}
+        score = (item.get("scores") or {}).get(profile_id)
+        notified = profile_id in set(item.get("score_notified_profiles") or [])
+        return (_plain(score) if score is not None else None), notified
+
+    def save_score(self, url_hash: str, profile_id: str, score: dict[str, Any]) -> None:
+        """
+        Store one profile's score under scores.<profile_id>, creating the map when the row
+        has none. Raises ConditionalCheckFailedException when the row itself is gone, so a
+        score never creates a row of its own.
+        """
+        try:
+            self.table.update_item(
+                Key={"url_hash": url_hash},
+                UpdateExpression="SET scores.#p = :s",
+                ConditionExpression="attribute_exists(scores)",
+                ExpressionAttributeNames={"#p": profile_id},
+                ExpressionAttributeValues={":s": score},
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "ConditionalCheckFailedException":
+                raise
+            self.table.update_item(
+                Key={"url_hash": url_hash},
+                UpdateExpression="SET scores = :m",
+                ConditionExpression="attribute_exists(url_hash) AND attribute_not_exists(scores)",
+                ExpressionAttributeValues={":m": {profile_id: score}},
+            )
+
+    def mark_score_notified(self, url_hash: str, profile_id: str) -> None:
+        """Record that Discord accepted this profile's scored alert for the posting."""
+        self.table.update_item(
+            Key={"url_hash": url_hash},
+            UpdateExpression="SET last_score_notified_at = :ts ADD score_notified_profiles :pid",
+            ExpressionAttributeValues={":ts": utc_now(), ":pid": {profile_id}},
+        )
+
+    @staticmethod
+    def _quota_key(profile_id: str, day: str) -> dict[str, str]:
+        return {"url_hash": f"{SCORE_QUOTA_PREFIX}{profile_id}#{day}"}
+
+    def score_quota_used(self, profile_id: str, day: str) -> int:
+        """LLM calls already made for this profile on this UTC date (YYYY-MM-DD)."""
+        item = self.table.get_item(
+            Key=self._quota_key(profile_id, day), ProjectionExpression="used"
+        ).get("Item") or {}
+        return int(item.get("used") or 0)
+
+    def use_score_quota(self, profile_id: str, day: str) -> None:
+        """Count one LLM call against this profile's daily cap."""
+        self.table.update_item(
+            Key=self._quota_key(profile_id, day),
+            UpdateExpression=(
+                "SET is_active = :inactive, first_seen_at = if_not_exists(first_seen_at, :now) "
+                "ADD used :one"
+            ),
+            ExpressionAttributeValues={":inactive": False, ":now": utc_now(), ":one": 1},
+        )
+
+
+def _plain(value: Any) -> Any:
+    """DynamoDB hands numbers back as Decimal: turn them into int (or float) again."""
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    return value

@@ -16,6 +16,8 @@ Globals:
         CONFIG_BUCKET: !Ref ConfigBucket
         SCRAPE_QUEUE_URL: !Ref ScrapeJobsQueue
         DISCORD_QUEUE_URL: !Ref DiscordNotifyQueue
+        SCORE_QUEUE_URL: !Ref ScoreQueue
+        POSTINGS_BUCKET: !Ref PostingsBucket
 
 Resources:
   JobsTable:
@@ -94,6 +96,38 @@ Resources:
         deadLetterTargetArn: !GetAtt DiscordNotifyDLQ.Arn
         maxReceiveCount: 5
 
+  # Job descriptions of postings waiting for the LLM scorer (descriptions/<url_hash>.txt)
+  PostingsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "job-alerts-postings-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireDescriptions
+            Status: Enabled
+            Prefix: descriptions/
+            ExpirationInDays: 30
+
+  ScoreDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+
+  # Drained by the scorer on a schedule, not by an event source mapping
+  ScoreQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 300
+      MessageRetentionPeriod: 1209600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ScoreDLQ.Arn
+        maxReceiveCount: 3
+
   DiscoverFunction:
     Type: AWS::Serverless::Function
     Properties:
@@ -125,6 +159,10 @@ Resources:
             TableName: !Ref JobsTable
         - SQSSendMessagePolicy:
             QueueName: !GetAtt DiscordNotifyQueue.QueueName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt ScoreQueue.QueueName
+        - S3WritePolicy:
+            BucketName: !Ref PostingsBucket
       Events:
         ScrapeQueueEvent:
           Type: SQS
@@ -173,6 +211,31 @@ Resources:
         - DynamoDBCrudPolicy:
             TableName: !Ref JobsTable
 
+  ScoreFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: handlers.score_handler
+      Timeout: 300
+      Environment:
+        Variables:
+          # SecureString you create yourself (Systems Manager > Parameter Store)
+          GEMINI_API_KEY_PARAM: /job-alerts/gemini-api-key
+          SCORE_MAX_PER_RUN: "10"
+          SCORE_SPACING_SECONDS: "4"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref JobsTable
+        - S3ReadPolicy:
+            BucketName: !Ref ConfigBucket
+        - S3ReadPolicy:
+            BucketName: !Ref PostingsBucket
+        - SQSPollerPolicy:
+            QueueName: !GetAtt ScoreQueue.QueueName
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt ScoreQueue.QueueName
+        - SSMParameterReadPolicy:
+            ParameterName: job-alerts/gemini-api-key
+
   DiscoverLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -197,6 +260,12 @@ Resources:
       LogGroupName: !Sub "/aws/lambda/${CleanupFunction}"
       RetentionInDays: 14
 
+  ScoreLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ScoreFunction}"
+      RetentionInDays: 14
+
   SchedulerRole:
     Type: AWS::IAM::Role
     Properties:
@@ -217,6 +286,7 @@ Resources:
                 Resource:
                   - !GetAtt DiscoverFunction.Arn
                   - !GetAtt CleanupFunction.Arn
+                  - !GetAtt ScoreFunction.Arn
 
   BoardScanSchedule:
     Type: AWS::Scheduler::Schedule
@@ -242,6 +312,18 @@ Resources:
         RoleArn: !GetAtt SchedulerRole.Arn
         Input: "{}"
 
+  # Runs never overlap: the scorer's 300 s timeout is well under the 15-minute interval
+  ScoreSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      ScheduleExpression: rate(15 minutes)
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt ScoreFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: "{}"
+
 Outputs:
   JobsTableName:
     Value: !Ref JobsTable
@@ -255,3 +337,11 @@ Outputs:
     Value: !Ref ScrapeJobsDLQ
   DiscordDLQUrl:
     Value: !Ref DiscordNotifyDLQ
+  ScoreFunctionName:
+    Value: !Ref ScoreFunction
+  ScoreQueueUrl:
+    Value: !Ref ScoreQueue
+  ScoreDLQUrl:
+    Value: !Ref ScoreDLQ
+  PostingsBucketName:
+    Value: !Ref PostingsBucket

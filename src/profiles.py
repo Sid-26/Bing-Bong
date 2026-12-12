@@ -21,8 +21,20 @@ logger = logging.getLogger(__name__)
 # boards_file is a full S3 key from the bucket root (any folder), e.g.
 # "profiles/sid/boards.json" or "shared/tech.json". It holds the boards to scrape, grouped
 # by ATS. When a profile sets none, DEFAULT_BOARDS_FILE at the bucket root is used.
+#
+# scoring (optional) turns on the LLM scorer for the profile. Postings that pass all of the
+# profile's filters are scored against its resumes and the ones at or above the threshold
+# go to a second webhook; the regular alerts are unchanged. Keys: enabled, model,
+# webhook_url, threshold (0-100), max_per_day (LLM calls per UTC day), weights (skills,
+# experience, role, education, location, work_mode) and preferences: locations (a ranked
+# list of {"match": [words], "score": n}), other_location_score, work_mode (remote,
+# hybrid_max, hybrid_day_penalty, hybrid_unknown_days, onsite, unknown) and notes (text the
+# model reads when judging role fit). Resumes are the .md and .txt files in
+# profiles/<profile_id>/resumes/; a resume's id is its file name without the extension.
 PROFILES_PREFIX = "profiles/"
 DEFAULT_BOARDS_FILE = "boards.json"
+RESUMES_FOLDER = "resumes/"
+RESUME_EXTENSIONS = (".md", ".txt")
 
 
 def _get_json(s3: Any, bucket: str, key: str) -> Any:
@@ -102,3 +114,34 @@ def load_notify_settings(profile_id: str) -> tuple[str | None, str]:
     if not config.get("active", True):
         return None, profile_name
     return config.get("discord_webhook_url") or None, profile_name
+
+
+def load_scoring_settings(profile_id: str) -> dict[str, Any]:
+    """
+    What the scorer needs for one profile: the "scoring" block of its config.json plus
+    "profile_name", "active" and "resumes" ({resume id: text}, read from the .md and .txt
+    files directly under profiles/<profile_id>/resumes/). Raises if config.json is missing
+    or unreadable.
+    """
+    bucket = os.environ["CONFIG_BUCKET"]
+    s3 = boto3.client("s3")
+    config = _get_json(s3, bucket, f"{PROFILES_PREFIX}{profile_id}/config.json")
+
+    prefix = f"{PROFILES_PREFIX}{profile_id}/{RESUMES_FOLDER}"
+    resumes: dict[str, str] = {}
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+        for obj in page.get("Contents", []):
+            name = obj["Key"][len(prefix) :]
+            if "/" in name or not name.lower().endswith(RESUME_EXTENSIONS):
+                continue
+            body = s3.get_object(Bucket=bucket, Key=obj["Key"])["Body"].read()
+            text = body.decode("utf-8", errors="replace").strip()
+            if text:
+                resumes[name.rsplit(".", 1)[0]] = text
+
+    return {
+        **(config.get("scoring") or {}),
+        "profile_name": config.get("profile_name") or profile_id,
+        "active": config.get("active", True),
+        "resumes": resumes,
+    }
