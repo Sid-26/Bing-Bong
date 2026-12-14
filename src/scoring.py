@@ -51,12 +51,13 @@ LABEL_BANDS = (
 RUBRIC = """You are an experienced technical recruiter. Score how well each of a candidate's resumes fits one job posting.
 
 Score every resume independently on four dimensions, each an integer from 0 to 100:
-- skills: the posting's required and preferred skills, tools and technologies that the resume actually shows. 90+ nearly all required skills shown; 70 most required skills; 50 about half, or only adjacent skills; 20 few or none.
-- experience: years and kind of experience against what the posting asks. 90+ matches the asked level; 70 slightly short or slightly over; 50 clearly short or clearly overqualified; 20 far off (for example a senior role for a new graduate).
+- skills: the share of the posting's required skills, tools and technologies that the resume names or clearly demonstrates. A related one (another database, cloud or scripting language) earns at most half credit, and preferred or asset skills never lift the score above what the required ones earn. 90+ every required skill; 70 about three quarters; 50 about half; 35 about a third; 15 few or none.
+- experience: the candidate's professional experience against what the posting asks, counting co-ops and internships for their real length. Stay in the lower half unless the resume clearly meets the asked years in the same kind of work. 80+ clearly meets it; 60 about a year short, or a different domain; 40 clearly short or clearly overqualified; 20 far off (for example a senior role for a new graduate).
 - role: how close the resume's past work and projects are to this role's day-to-day work and domain. 90+ the same kind of role; 70 closely related; 50 loosely related; 20 unrelated.
 - education: degrees, fields and certifications against the posting's requirements. 90+ meets or exceeds; 70 mostly meets; 50 partly; 20 misses a stated hard requirement. When the posting states no education requirement, score 80.
 
 Rules:
+- Grade strictly. When the evidence is partial or only adjacent, give the lower score.
 - Credit only what a resume shows. Never assume a skill that is not written.
 - Penalize a seniority mismatch in experience.
 - Use the candidate notes, when given, only to judge role fit.
@@ -65,7 +66,7 @@ Rules:
 Also report facts about the posting itself. Do not score them:
 - work_mode: "remote", "hybrid" or "onsite" only when the posting says so, otherwise "unknown". Remote within a country is "remote".
 - office_days_per_week: the in-office days per week a hybrid posting states (0 to 5), otherwise null.
-- locations: the cities or regions the role can be based in, as written. Empty when none are stated.
+- locations: the cities or regions this role can actually be based in, as written. A sentence in the description saying where the position can be located is authoritative: report only those places, even when the Location line, a location list or a header names more. Otherwise report the places the posting gives, preferring cities over a bare province or country. Empty when none are stated.
 - seniority: intern, junior, intermediate, senior, lead or unknown.
 - years_experience_min: the fewest years of professional experience the posting explicitly asks for, as an integer. For a range take the lower number ("3-5 years" is 3). When several different amounts are written, give the largest. Count only years that are written: never infer them from the title, seniority words or the duties. null when the posting states no years.
 - salary: the pay range as written, or null.
@@ -311,11 +312,16 @@ def work_mode_score(preferences: dict[str, Any], work_mode: str, office_days: in
     return int(scores["unknown"])
 
 
-def _int(value: Any, default: int) -> int:
+def _optional_int(value: Any) -> int | None:
     try:
         return int(value)
     except (TypeError, ValueError):
-        return default
+        return None
+
+
+def _int(value: Any, default: int) -> int:
+    number = _optional_int(value)
+    return default if number is None else number
 
 
 def _yoe_settings(preferences: dict[str, Any]) -> dict[str, Any]:
@@ -428,14 +434,17 @@ def score_posting(
 
     facts = answer["posting"]
     preferences = settings.get("preferences") or {}
-    loc_score, loc_match = location_score(
-        preferences, facts["work_mode"], [*facts["locations"], posting.get("location") or ""]
-    )
+    # The model has read the description, so its places win. The scraped location field can list
+    # offices the text rules out, and is used only when the model found none.
+    places = facts["locations"] or [posting.get("location") or ""]
+    loc_score, loc_match = location_score(preferences, facts["work_mode"], places)
     mode_score = work_mode_score(preferences, facts["work_mode"], facts["office_days_per_week"])
     years = facts["years_experience_min"]
     years_score = yoe_score(preferences, years)
     cap = yoe_cap(preferences, years)
     weights = {**DEFAULT_WEIGHTS, **(settings.get("weights") or {})}
+    # How far location, work mode and years may lift a total above the resume fit; None: no limit
+    boost = _optional_int(settings.get("max_preference_boost"))
 
     best: dict[str, Any] | None = None
     for rid, scores in answer["resumes"].items():
@@ -446,6 +455,10 @@ def score_posting(
             "yoe": years_score,
         }
         total = weighted_total(weights, sub)
+        fit = weighted_total(weights, {dim: scores[dim] for dim in RESUME_DIMENSIONS})
+        fit_capped = boost is not None and total > fit + boost
+        if fit_capped:
+            total = fit + boost
         capped = cap is not None and total > cap
         if capped:
             total = cap
@@ -454,6 +467,8 @@ def score_posting(
                 "total": total,
                 "resume": rid,
                 "sub": sub,
+                "resume_fit": fit,
+                "fit_capped": fit_capped,
                 "yoe_capped": capped,
                 "strengths": scores["strengths"],
                 "gaps": scores["gaps"],
@@ -467,6 +482,7 @@ def score_posting(
         "work_mode": facts["work_mode"],
         "office_days_per_week": facts["office_days_per_week"],
         "location_match": loc_match,
+        "locations": facts["locations"],
         "seniority": facts["seniority"],
         "years_experience_min": years,
         "salary": facts["salary"],
@@ -490,8 +506,9 @@ def build_score_embed(item: dict[str, Any], result: dict[str, Any], profile_name
     if result.get("tags"):
         description += "\n" + " · ".join(result["tags"])
 
+    place = result.get("location_match") or ", ".join(result.get("locations") or []) or item.get("location")
     fields = [
-        {"name": "Location", "value": (result.get("location_match") or item.get("location") or "Not stated")[:250], "inline": True},
+        {"name": "Location", "value": (place or "Not stated")[:250], "inline": True},
         {"name": "Work mode", "value": _work_mode_text(result), "inline": True},
     ]
     if result.get("salary"):
@@ -519,6 +536,8 @@ def build_score_embed(item: dict[str, Any], result: dict[str, Any], profile_name
     if "yoe" in sub:  # scores saved before years of experience existed have none
         parts.append(f"YOE {sub['yoe']}")
     scores_text = " · ".join(parts)
+    if result.get("fit_capped"):
+        scores_text += f"\nTotal capped: resume fit is only {result.get('resume_fit')}"
     if result.get("yoe_capped"):
         scores_text += "\nTotal capped: the posting asks for more years than you target"
     fields.append({"name": "Scores", "value": scores_text})

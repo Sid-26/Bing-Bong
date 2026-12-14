@@ -25,7 +25,8 @@ logger = logging.getLogger(__name__)
 # scoring (optional) turns on the LLM scorer for the profile. Postings that pass all of the
 # profile's filters are scored against its resumes and the ones at or above the threshold
 # go to a second webhook; the regular alerts are unchanged. Keys: enabled, model,
-# webhook_url, threshold (0-100), max_per_day (LLM calls per UTC day), weights (skills,
+# webhook_url, threshold (0-100), max_per_day (LLM calls per UTC day), max_preference_boost
+# (how far the preferences may lift a total above the resume fit), weights (skills,
 # experience, role, education, location, work_mode, yoe) and preferences: locations (a ranked
 # list of {"match": [words], "score": n}), other_location_score, work_mode (remote,
 # hybrid_max, hybrid_day_penalty, hybrid_unknown_days, onsite, unknown), yoe (scores: years

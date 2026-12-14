@@ -315,6 +315,7 @@ Add a `scoring` block to a profile's `config.json` and put one or more resumes i
   "webhook_url": "https://discord.com/api/webhooks/<id>/<token>",
   "threshold": 70,
   "max_per_day": 100,
+  "max_preference_boost": 10,
   "weights": { "skills": 25, "experience": 10, "role": 15, "education": 5, "location": 15, "work_mode": 10, "yoe": 20 },
   "preferences": {
     "locations": [
@@ -327,7 +328,7 @@ Add a `scoring` block to a profile's `config.json` and put one or more resumes i
     "other_location_score": 30,
     "work_mode": { "remote": 100, "hybrid_max": 90, "hybrid_day_penalty": 5, "hybrid_unknown_days": 80, "onsite": 50, "unknown": 60 },
     "yoe": {
-      "scores": { "0": 100, "1": 100, "2": 80, "3": 45 },
+      "scores": { "0": 100, "1": 100, "2": 60, "3": 30 },
       "more_score": 10,
       "unknown_years": 0,
       "cap": { "min_years": 4, "max_total": 60 }
@@ -344,14 +345,15 @@ Add a `scoring` block to a profile's `config.json` and put one or more resumes i
 | `webhook_url` | none | Where scored alerts go: a separate channel from `discord_webhook_url`. Without one, scores are saved and nothing is posted. |
 | `threshold` | 70 | Post when the weighted total is at least this. Lower totals are saved only. |
 | `max_per_day` | 100 | Gemini calls per UTC day for this profile. Postings past the cap wait for the next day. |
+| `max_preference_boost` | no limit | How far location, work mode and years may lift a total above the resume fit (the weighted average of skills, experience, role and education). Keeps a poor match in a good city from reaching the threshold. |
 | `weights` | skills 30, experience 20, role 15, education 5, location 15, work_mode 15, yoe 0 | Relative weights of the seven sub-scores; they do not need to add up to 100. `yoe` counts only once you give it a weight. |
-| `preferences.locations` | none | Ranked places. Each place the posting names is matched as whole words and the best entry wins; longer words win over shorter ones inside them, so "Greater Toronto Area" counts as the GTA entry. A remote posting takes the entry that lists `remote`. |
+| `preferences.locations` | none | Ranked places. Each place the posting names is matched as whole words and the best entry wins; longer words win over shorter ones inside them, so "Greater Toronto Area" counts as the GTA entry. A remote posting takes the entry that lists `remote`. The places are the ones the model reads from the description; the scraped location field is used only when it finds none. |
 | `preferences.other_location_score` | 30 | Location score when nothing matches. |
 | `preferences.work_mode` | as above | Remote, onsite and unknown scores. Hybrid scores `hybrid_max` minus `hybrid_day_penalty` for each office day after the first (never below `onsite`), or `hybrid_unknown_days` when the posting gives no number. |
 | `preferences.yoe` | `scores` 0-1 years 100, 2 years 80, 3 years 45; `more_score` 10; `unknown_years` 0; no `cap` | The years of experience the posting explicitly asks for, scored from your own table. `scores` maps a number of years to a score (a year between two entries takes the lower one), `more_score` applies above the highest listed year, and a posting that states no years counts as `unknown_years`. The optional `cap` limits the total to `max_total` when the posting asks for `min_years` or more, so such a posting can never reach the threshold. |
 | `preferences.notes` | none | Text the model reads when judging role fit. |
 
-**How a score is made.** One Gemini call per posting and profile covers all of the profile's resumes. The model returns, as JSON checked against a schema, four 0-100 scores per resume (skills, experience, role, education) with up to 3 strengths and gaps, plus facts about the posting (work mode, office days, places, seniority, the years of experience it asks for, salary). It never scores location, work mode or years: Python scores those from your preferences, so the ranking is exact. Each resume's total is the weighted average of its seven scores, lowered to the `yoe` cap when one applies, and the best resume's total is the posting's score. Labels: 85+ excellent, 70+ good, 55+ fair, otherwise weak.
+**How a score is made.** One Gemini call per posting and profile covers all of the profile's resumes. The model returns, as JSON checked against a schema, four 0-100 scores per resume (skills, experience, role, education) with up to 3 strengths and gaps, plus facts about the posting (work mode, office days, places, seniority, the years of experience it asks for, salary). It never scores location, work mode or years: Python scores those from your preferences, so the ranking is exact. Each resume's total is the weighted average of its seven scores, lowered to the `max_preference_boost` limit or the `yoe` cap when one applies, and the best resume's total is the posting's score. The grading anchors for the four resume scores are in the system prompt in `src/scoring.py`. Labels: 85+ excellent, 70+ good, 55+ fair, otherwise weak.
 
 **Cost.** About 3,500 input and 600 output tokens per posting. At Gemini 3.8 Flash's prices ($0.75 / $3.75 per million tokens until the end of 2026, then $1.50 / $7.50) that is $0.003 to $0.006 a posting, a few dollars a month at 30 postings a day. `max_per_day` caps the worst case.
 

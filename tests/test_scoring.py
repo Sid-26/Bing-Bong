@@ -440,6 +440,66 @@ def test_score_posting_caps_the_total_when_many_years_are_asked():
     assert (run(6, 20)["total"], run(6, 20)["yoe_capped"]) == (20, False)
 
 
+def test_score_posting_takes_places_from_the_model_over_the_scraped_location():
+    # The scraped field names Toronto, but the description only offers two other offices
+    client = FakeClient(_gemini_response(_answer(locations=("Winnipeg", "London"), swe=(80, 80, 80, 80))))
+
+    result = score_posting({**SETTINGS, "resumes": {"swe": "x"}}, POSTING, "k", client)
+
+    assert result["sub"]["location"] == 30
+    assert result["location_match"] is None
+    assert result["locations"] == ["Winnipeg", "London"]
+
+
+def test_score_posting_uses_the_scraped_location_when_the_model_found_none():
+    client = FakeClient(_gemini_response(_answer(locations=(), swe=(80, 80, 80, 80))))
+
+    result = score_posting({**SETTINGS, "resumes": {"swe": "x"}}, POSTING, "k", client)
+
+    assert (result["sub"]["location"], result["location_match"]) == (90, "Toronto, ON")
+
+
+BOOST_WEIGHTS = {"skills": 25, "experience": 10, "role": 15, "education": 5, "location": 15, "work_mode": 10, "yoe": 20}
+
+
+def _score_with_boost(skills_etc, **settings):
+    client = FakeClient(_gemini_response(_answer(days=None, swe=skills_etc)))
+    base = {**SETTINGS, "resumes": {"swe": "x"}, "weights": BOOST_WEIGHTS}
+    return score_posting({**base, **settings}, POSTING, "k", client)
+
+
+def test_preferences_cannot_lift_a_weak_resume_fit_past_the_boost():
+    weak = (35, 70, 25, 90)  # resume fit 44; location 90, mode 80 and yoe 100 would make it 66
+
+    capped = _score_with_boost(weak, max_preference_boost=10)
+    assert (capped["total"], capped["resume_fit"], capped["fit_capped"]) == (54, 44, True)
+    assert capped["label"] == "WEAK MATCH"
+    assert capped["yoe_capped"] is False
+
+    assert _score_with_boost(weak, max_preference_boost=0)["total"] == 44
+    for no_limit in ({}, {"max_preference_boost": None}, {"max_preference_boost": "lots"}):
+        free = _score_with_boost(weak, **no_limit)
+        assert (free["total"], free["fit_capped"]) == (66, False)
+
+
+def test_a_good_resume_fit_is_not_changed_by_the_boost():
+    result = _score_with_boost((80, 80, 80, 80), max_preference_boost=10)
+    assert (result["total"], result["resume_fit"], result["fit_capped"]) == (86, 80, False)
+
+
+def test_score_embed_shows_the_models_places_and_the_fit_cap():
+    result = {"total": 54, "resume": "swe", "model": "m", "work_mode": "hybrid", "office_days_per_week": None,
+              "location_match": None, "locations": ["Winnipeg", "London"], "seniority": "unknown",
+              "salary": None, "tags": [], "strengths": [], "gaps": [], "resume_fit": 44, "fit_capped": True,
+              "sub": {"skills": 35}}
+
+    embed = build_score_embed({"company": "A", "title": "B", "location": "Toronto, ON"}, result, "Sid")
+
+    fields = {f["name"]: f["value"] for f in embed["fields"]}
+    assert fields["Location"] == "Winnipeg, London"
+    assert "resume fit is only 44" in fields["Scores"]
+
+
 def test_score_posting_model_override():
     client = FakeClient(_gemini_response(_answer(swe=(1, 1, 1, 1), data=(1, 1, 1, 1))))
     result = score_posting(SETTINGS, POSTING, "k", client, model="gemini-3.1-flash-lite")
