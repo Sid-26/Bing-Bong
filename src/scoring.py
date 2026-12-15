@@ -9,6 +9,7 @@ from http_client import StealthClient
 from utils import format_posted_date
 
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)  # Lambda's root logger is WARNING, which would drop the token counts
 
 # The model scores resume fit only. Location and work mode are facts it reports, and this
 # module scores them from the profile's ranked preferences, so that ordering is exact.
