@@ -14,6 +14,8 @@ I used to check sites like LinkedIn and other job boards and realized a lot of j
 
 **LLM (optional scorer):** Gemini 3.8 Flash over its REST API, with structured JSON output; the key is kept in SSM Parameter Store
 
+<img src="./gemini.png" alt="Gemini Example Output" width="300">
+
 ## Contents
 
 - [Features](#features)
