@@ -31,7 +31,7 @@ I used to check sites like LinkedIn and other job boards and realized a lot of j
 
 ## Features
 
-- **Direct ATS API ingestion:** Supports five board types (Workday, Greenhouse, Lever, Oracle Recruiting Cloud, and SuccessFactors / server-rendered HTML or XML sitemaps), querying internal JSON endpoints directly instead of running headless browsers.
+- **Direct ATS API ingestion:** Supports six board types (Workday, Greenhouse, Lever, Ashby, Oracle Recruiting Cloud, and SuccessFactors / server-rendered HTML or XML sitemaps), querying internal JSON endpoints directly instead of running headless browsers.
 - **Two-stage filtering:** Runs a cheap Stage 1 pass on listing metadata (age, title, location) before fetching full job pages for Stage 2 description and strict location verification.
 - **O(1) deduplication and idempotent alerts:** Canonicalizes every URL and hashes it as a DynamoDB partition key so each posting is evaluated and alerted at most once per profile, even across SQS redeliveries.
 - **Multi-profile fan-out:** Supports multiple users with independent keywords, boards, and Discord webhooks on one shared stack, while fetching shared boards only once per cycle.
@@ -75,7 +75,7 @@ flowchart LR
 
 Instead of running a single monolithic scraper, the pipeline decouples discovery, extraction, notification, retention, and optional LLM scoring across five zip-packaged AWS Lambda functions (256 MB RAM, Python 3.14, `arm64`) connected by SQS queues, DynamoDB, S3, and CloudWatch Logs.
 
-- **Discovery & Ingestion (Direct ATS APIs):** EventBridge Scheduler triggers the **Discover** Lambda every 15 minutes (3-minute flexible window). Discover reads active profile configs and board lists from a private S3 bucket, groups identical boards (same URL, Workday facets, and search text) so each endpoint is fetched once, and queries reverse-engineered/public ATS JSON APIs directly.
+- **Discovery & Ingestion (Direct ATS APIs):** EventBridge Scheduler triggers the **Discover** Lambda every 15 minutes (3-minute flexible window). Discover reads active profile configs and board lists from a private S3 bucket, groups identical boards (same URL, facets, and search text) so each endpoint is fetched once, and queries reverse-engineered/public ATS JSON APIs directly.
 - **Extraction & Anti-WAF (`curl_cffi`):** New postings flow through `ScrapeJobsQueue` with randomized delivery delays (up to 300 s) to smooth traffic spikes. The **Extract** Lambda (max concurrency 4) fetches full job details via `curl_cffi` impersonating Chrome's TLS fingerprint, falling back from ATS APIs to JSON-LD and visible DOM text, with jittered backoff and a hard 10-second pre-timeout deadline so cleanup bookkeeping always completes.
 - **Two-Stage Transformation (Compiled Regex):** Stage 1 filters listings by posting age, compiled word-boundary title/blacklist regexes, and location before queueing. Stage 2 re-validates the full extracted posting with strict location checks and optional description keyword matching.
 - **Load, Deduplication & Retention (O(1) DynamoDB):** Every posting is indexed in DynamoDB (`JobsTable`, provisioned 5 RCU / 5 WCU) by the SHA-256 hash of its canonicalized URL (tracking parameters stripped). Discover checks candidate URLs via `BatchGetItem` (100 keys per call) for O(1) per-key deduplication, Extract records `evaluated_profiles` and `matched_profiles`, and a daily **Cleanup** Lambda deletes inactive rows older than 14 days (capped at 500 deletes per run to stay within provisioned write capacity).
@@ -121,9 +121,12 @@ The fetcher is chosen from the board URL's host, not from the group name in the 
 |---|---|---|---|---|
 | Greenhouse | `greenhouse.io` | `boards-api.greenhouse.io/v1/boards/<token>/jobs` | the same API for one job | yes (`updated_at`) |
 | Lever | `jobs.lever.co`, `jobs.eu.lever.co` | `api.lever.co/v0/postings/<site>` (EU host too) | the same API for one posting | yes (`createdAt`) |
+| Ashby | `jobs.ashbyhq.com` | `api.ashbyhq.com/posting-api/job-board/<board>` (the whole board; `locationId` and `departmentId` filters also read the hosted page's own data) | JSON-LD on the posting page | yes (`publishedAt`) |
 | Workday | `myworkdayjobs.com` | CXS search `POST /wday/cxs/<tenant>/<site>/jobs`, 20 per page, with facets | CXS job-detail `GET` | yes (the "Posted N days ago" text) |
 | Oracle Recruiting Cloud | `oraclecloud.com/.../sites/<n>` | `hcmRestApi` `recruitingCEJobRequisitions` | `recruitingCEJobRequisitionDetails` | no |
-| SuccessFactors and other server-rendered pages | any other URL | job-like links on the page, or `<urlset>` sitemap entries | JSON-LD, else the page's visible text | no |
+| SuccessFactors and other server-rendered pages | any other URL | job-like links on the page, `<urlset>` sitemap entries, or the `<item>`s of an RSS job feed | JSON-LD, else the page's visible text | no |
+
+Some career sites load their results with JavaScript but publish a feed. Point the board at the feed URL instead of the search page: a URL ending in `.xml`, or any response that starts as `<rss`, is read as a sitemap (`<loc>` entries) or as an RSS job feed (each `<item>`'s link, with the place from its `<location>` and the same place dropped from the end of the title).
 
 Pages that show no location text (SuccessFactors) get one from the posting link's slug, for example `.../job/Toronto-Business-Analyst-ON/123` gives `Toronto, ON`. Whether that place is wanted is still decided by your `location_keywords`.
 
@@ -140,14 +143,15 @@ All HTTP goes through a `curl_cffi` session that impersonates Chrome's TLS finge
 
 Keywords match whole words, case-insensitively. If `ontario` is in `location_keywords`, a standalone `ON` in a location (for example `Ottawa, ON`) also counts, and a workplace type of "telecommute" counts as `remote`. An empty list means "no restriction" for that rule. A posting with no readable date is never dropped for age.
 
-**Location on Workday boards.** Workday can filter by place on the server, so the profile's keywords are only used when that filter is absent or not working:
+**Location on Workday and Ashby boards.** Both can filter by place on the server, so the profile's keywords are only used when that filter is absent or not working:
 
 | Board entry | Location filtering |
 |---|---|
-| No location facet (or not a Workday board) | `location_keywords` apply at both stages. |
-| A location facet that works | Workday filters by place; `location_keywords` are skipped for that board. |
-| The facet request fails or returns nothing | The board is fetched again without facets and `location_keywords` apply. |
-| The facet key is not a filter on that site (Workday silently ignores unknown keys and returns everything) | The listing is kept, a warning names the key, and `location_keywords` apply. |
+| No location facet (or not a Workday or Ashby board) | `location_keywords` apply at both stages. |
+| A location facet that works | The board filters by place; `location_keywords` are skipped for that board. |
+| The facet request fails or returns nothing (Workday) | The board is fetched again without facets and `location_keywords` apply. |
+| An Ashby board where the facets match nothing | The board stays empty until a posting matches. It is not fetched again without facets, because that would also drop the work mode and employment filters. |
+| The facet key is not a filter on that site (Workday silently ignores unknown keys and returns everything; Ashby reports them, and `locationId` / `departmentId` when its page data cannot be read) | The listing is kept, a warning names the key, and `location_keywords` apply. |
 | `skip_location_keywords` set on the board | Overrides the automatic rule, except that a board that fell back to no facets always uses the keywords. |
 
 ### Data stores
@@ -198,7 +202,7 @@ boards.json                         default boards file when a profile names non
 ├── src/                        Lambda code, zip-packaged by SAM
 │   ├── handlers.py             the five Lambda entry points and the Stage 1 / Stage 2 logic
 │   ├── scoring.py              LLM scorer: rubric, Gemini call, answer checks, weighting, scored embed
-│   ├── normalize.py            per-board listing fetchers (Greenhouse, Lever, Workday, Oracle, HTML/XML)
+│   ├── normalize.py            per-board listing fetchers (Greenhouse, Lever, Ashby, Workday, Oracle, HTML/XML)
 │   ├── extract.py              full-posting extraction (ATS APIs, then JSON-LD / visible text)
 │   ├── filters.py              title, location and description keyword matching
 │   ├── profiles.py             reads profile config, boards files and resumes from S3
@@ -283,6 +287,16 @@ Boards are grouped by board type for readability; the fetcher is picked from eac
       "skip_location_keywords": true
     }
   ],
+  "ashby": [
+    {
+      "name": "Pied Piper",
+      "url": "https://jobs.ashbyhq.com/piedpiper",
+      "facets": {
+        "locationId": ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"],
+        "workplaceType": ["Hybrid"]
+      }
+    }
+  ],
   "greenhouse": [
     { "name": "Hooli", "url": "https://job-boards.greenhouse.io/hooli" }
   ],
@@ -298,8 +312,8 @@ Boards are grouped by board type for readability; the fetcher is picked from eac
 |---|---|---|
 | `name` | all | Required. Shown in the alert title. |
 | `url` | all | Required. The board's career-site URL. For Workday it must not carry a `?query`. |
-| `max_pages` | Workday | Pages of 20 postings to fetch, newest first (default 2, or `DEFAULT_MAX_PAGES`). Greenhouse and Lever return the whole board. |
-| `facets` | Workday | Server-side filters, for example `{"locations": ["<id>"]}`. Key names differ per company (`locations`, `locationCountry`, `Location_Country`, ...). Apply a location filter on the career site and copy the parameter name and id from the URL it produces. |
+| `max_pages` | Workday | Pages of 20 postings to fetch, newest first (default 2, or `DEFAULT_MAX_PAGES`). Greenhouse, Lever and Ashby return the whole board. |
+| `facets` | Workday, Ashby | Server-side filters, for example `{"locations": ["<id>"]}`. Workday key names differ per company (`locations`, `locationCountry`, `Location_Country`, ...). Apply a location filter on the career site and copy the parameter name and id from the URL it produces. Ashby takes the four names its own URLs use: `locationId`, `departmentId`, `employmentType` (`FullTime`, ...) and `workplaceType` (`Hybrid`, `Remote`, `OnSite`). A posting must pass every key and match any one value of each; a `locationId` matches a posting's primary or secondary place, and a `departmentId` its team or any team below it. A posting that states no work mode never matches a `workplaceType` filter. |
 | `search_text` | Workday | The site's free-text search. Use a separate entry for each term. |
 | `skip_location_keywords` | all | Force `location_keywords` off (`true`) or on (`false`) for this board. Useful when the board's own URL already filters by place, as in the Initech entry above. |
 | `proxy_url` | all | Send this board's requests through a proxy. |

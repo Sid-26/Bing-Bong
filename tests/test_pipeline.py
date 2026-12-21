@@ -488,6 +488,58 @@ def test_fallback_ignores_an_explicit_skip_because_nothing_filtered_the_location
     assert _queued_bodies(aws_env)[0]["url"] == TORONTO_JOB["url"]
 
 
+ASHBY_BOARD_URL = "https://jobs.ashbyhq.com/acme"
+
+
+def test_an_ashby_board_that_matches_nothing_is_not_retried_without_its_facets(aws_env, monkeypatch):
+    _facet_profile(aws_env, url=ASHBY_BOARD_URL, facets={"locationId": ["van"], "workplaceType": ["Hybrid"]})
+    calls = []
+
+    def fake_fetch(
+        board_url, max_pages=5, proxy_url=None, facets=None, search_text=None, ignored_facets=None
+    ):
+        calls.append(facets)
+        return [] if facets else [VANCOUVER_JOB, TORONTO_JOB]
+
+    monkeypatch.setattr(handlers, "fetch_board_listings", fake_fetch)
+
+    # A narrow filter can match nothing for a while. Retrying without it would let every work
+    # mode through on the keywords alone, so an empty answer stays empty
+    assert handlers.discover_handler({}, None) == {"enqueued": 0, "errors": []}
+    assert calls == [{"locationId": ["van"], "workplaceType": ["Hybrid"]}]
+
+
+def test_an_ashby_location_id_makes_the_board_the_location_filter(aws_env, monkeypatch):
+    _facet_profile(aws_env, url=ASHBY_BOARD_URL, facets={"locationId": ["van"]})
+    monkeypatch.setattr(handlers, "fetch_board_listings", lambda *a, **kw: [VANCOUVER_JOB, TORONTO_JOB])
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 2, "errors": []}
+    assert all(b["profiles"][0]["location_keywords"] == [] for b in _queued_bodies(aws_env))
+
+
+def test_an_ashby_department_alone_still_uses_location_keywords(aws_env, monkeypatch):
+    _facet_profile(aws_env, url=ASHBY_BOARD_URL, facets={"departmentId": ["eng"], "employmentType": ["FullTime"]})
+    monkeypatch.setattr(handlers, "fetch_board_listings", lambda *a, **kw: [VANCOUVER_JOB, TORONTO_JOB])
+
+    assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+    assert _queued_bodies(aws_env)[0]["profiles"][0]["location_keywords"] == ["toronto"]
+
+
+def test_ashby_location_ids_that_could_not_be_checked_fall_back_to_location_keywords(
+    aws_env, monkeypatch, caplog
+):
+    _facet_profile(aws_env, url=ASHBY_BOARD_URL, facets={"locationId": ["van"]})
+    monkeypatch.setattr(
+        handlers, "fetch_board_listings", _fetch_reporting_ignored(["locationId"], [VANCOUVER_JOB, TORONTO_JOB])
+    )
+
+    with caplog.at_level(logging.WARNING):
+        assert handlers.discover_handler({}, None) == {"enqueued": 1, "errors": []}
+
+    assert _queued_bodies(aws_env)[0]["url"] == TORONTO_JOB["url"]
+    assert "locationId" in caplog.text and "Acme" in caplog.text
+
+
 def test_board_is_reported_as_an_error_when_the_retry_fails_too(aws_env, monkeypatch):
     _facet_profile(aws_env, facets={"locations": ["abc"]})
     calls = []

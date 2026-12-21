@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -35,6 +36,187 @@ def _facet_names(tree: object) -> set[str]:
     return names
 
 
+# Ashby (jobs.ashbyhq.com/<board>). The board page is a JavaScript shell with no posting
+# links, so listings come from Ashby's public posting API. The filters of a board URL (the
+# query string a real career-site filter produces) go in facets under the same names:
+#   employmentType, workplaceType   fields of that API, e.g. "FullTime", "Hybrid"
+#   locationId, departmentId        known only to the data the hosted page itself loads (an
+#                                   undocumented endpoint), so they cost one more request
+ASHBY_HOST = "jobs.ashbyhq.com"
+ASHBY_API_URL = "https://api.ashbyhq.com/posting-api/job-board/{board}"
+ASHBY_PAGE_DATA_URL = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams"
+ASHBY_PAGE_DATA_QUERY = (
+    "query ApiJobBoardWithTeams($organizationHostedJobsPageName: String!) { "
+    "jobBoard: jobBoardWithTeams(organizationHostedJobsPageName: $organizationHostedJobsPageName) { "
+    "teams { id parentTeamId } "
+    "jobPostings { id teamId locationId secondaryLocations { locationId } } } }"
+)
+ASHBY_ID_FACETS = ("locationId", "departmentId")
+ASHBY_FIELD_FACETS = ("employmentType", "workplaceType")
+
+
+def is_ashby_board(board_url: str) -> bool:
+    return urlparse(board_url).netloc.lower() == ASHBY_HOST
+
+
+def _ashby_page_data(client: StealthClient, board: str) -> dict[str, dict[str, set[str]]]:
+    """
+    {posting id: {"locationId": {...}, "departmentId": {...}}} (ids lowercased) from the data
+    the hosted board page loads. A posting is in a location when it is its primary or a
+    secondary one, and in a department when its team is that department or sits below it.
+    Raises when the endpoint does not answer with the board.
+    """
+    resp = client.request_with_backoff(
+        "POST",
+        ASHBY_PAGE_DATA_URL,
+        json={
+            "operationName": "ApiJobBoardWithTeams",
+            "variables": {"organizationHostedJobsPageName": board},
+            "query": ASHBY_PAGE_DATA_QUERY,
+        },
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    body = resp.json() if resp.status_code == 200 else {}
+    data = (body.get("data") or {}).get("jobBoard")
+    if body.get("errors") or not data:
+        raise RuntimeError(f"Ashby filter data unavailable ({resp.status_code}): {board}")
+
+    parent = {t["id"]: t.get("parentTeamId") for t in data.get("teams") or [] if t.get("id")}
+    page_data: dict[str, dict[str, set[str]]] = {}
+    for posting in data.get("jobPostings") or []:
+        if not posting.get("id"):
+            continue
+        teams: set[str] = set()
+        team = posting.get("teamId")
+        while team and team not in teams:  # the set also ends a loop in the data
+            teams.add(team)
+            team = parent.get(team)
+        places = [posting.get("locationId")] + [
+            s.get("locationId") for s in posting.get("secondaryLocations") or [] if isinstance(s, dict)
+        ]
+        page_data[posting["id"]] = {
+            "locationId": {p.lower() for p in places if p},
+            "departmentId": {t.lower() for t in teams},
+        }
+    return page_data
+
+
+def _ashby_matches(
+    job: dict[str, object],
+    wanted: dict[str, set[str]],
+    page_data: dict[str, dict[str, set[str]]] | None,
+) -> bool:
+    """True when the posting passes every filter (all keys must match, any one value per key)."""
+    for key, values in wanted.items():
+        if key in ASHBY_ID_FACETS:
+            have = ((page_data or {}).get(str(job.get("id"))) or {}).get(key, set())
+            if not have & values:
+                return False
+        elif str(job.get(key) or "").strip().lower() not in values:
+            return False
+    return True
+
+
+def _ashby_listings(
+    client: StealthClient,
+    board: str,
+    facets: dict[str, list[str]] | None,
+    ignored_facets: list[str] | None,
+) -> list[dict[str, str | int | None]]:
+    """
+    Every listed posting of an Ashby board that passes facets (the whole board comes in one
+    response, so max_pages does not apply). Facet keys Ashby has no such filter for are
+    skipped, and so are locationId and departmentId when the page data is unavailable; both
+    are appended to ignored_facets so the caller can tell the board was not filtered by
+    them. With no ignored_facets list a page data failure raises instead.
+    """
+    resp = client.request_with_backoff("GET", ASHBY_API_URL.format(board=board))
+    if resp.status_code != 200:
+        raise RuntimeError(f"Ashby discovery failed ({resp.status_code}): {board}")
+    jobs = [
+        j
+        for j in resp.json().get("jobs") or []
+        if j.get("jobUrl") and j.get("isListed") is not False
+    ]
+
+    wanted: dict[str, set[str]] = {}
+    for key, values in (facets or {}).items():
+        name = next(
+            (k for k in ASHBY_ID_FACETS + ASHBY_FIELD_FACETS if k.lower() == str(key).lower()),
+            None,
+        )
+        if name is None:
+            if ignored_facets is not None:
+                ignored_facets.append(key)
+            continue
+        chosen = {
+            str(v).strip().lower()
+            for v in (values if isinstance(values, (list, tuple)) else [values])
+            if v and str(v).strip()
+        }
+        if chosen:
+            wanted[name] = chosen
+
+    page_data = None
+    if any(key in wanted for key in ASHBY_ID_FACETS):
+        try:
+            page_data = _ashby_page_data(client, board)
+        except Exception as exc:
+            if ignored_facets is None:
+                raise
+            logger.warning("Ashby filter data unavailable for %s (%s)", board, exc)
+            for key in ASHBY_ID_FACETS:
+                if wanted.pop(key, None) is not None:
+                    ignored_facets.append(key)
+
+    listings: list[dict[str, str | int | None]] = []
+    for job in jobs:
+        if not _ashby_matches(job, wanted, page_data):
+            continue
+        places = [job.get("location")] + [
+            s.get("location") for s in job.get("secondaryLocations") or [] if isinstance(s, dict)
+        ]
+        listings.append(
+            {
+                "url": job["jobUrl"],
+                "title": job.get("title"),
+                "location": " | ".join(dict.fromkeys(str(p).strip() for p in places if p and str(p).strip()))
+                or None,
+                "workplace_type": job.get("workplaceType"),
+                "posted_days_ago": days_since(job.get("publishedAt")),
+            }
+        )
+    return listings
+
+
+def _rss_listings(items: Any) -> list[dict[str, str | None]]:
+    """
+    Listings from the <item>s of an RSS job feed (OPG serves one at /sitemap.xml). The link
+    is the posting and a <location> (Google Base's g:location) is where it is. Such feeds
+    often repeat the place in the title, as "Business Analyst (Pickering, ON, CA, L1W 3J2)":
+    that suffix is dropped, only when it is the item's location, so the title filter sees
+    just the title. Items with no http link, and repeated links, are skipped. A feed shows
+    no posting date, so these are aged from the posting page.
+    """
+    listings: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for item in items:
+        link_tag = item.find("link")
+        href = link_tag.get_text(strip=True) if link_tag else ""
+        if not href.startswith("http") or href in seen:
+            continue
+        seen.add(href)
+        title_tag, place_tag = item.find("title"), item.find("location")
+        title = title_tag.get_text(strip=True) if title_tag else ""
+        place = place_tag.get_text(strip=True) if place_tag else ""
+        if place and title.endswith(f"({place})"):
+            title = title[: -(len(place) + 2)].rstrip()
+        listings.append(
+            {"url": href, "title": title or None, "location": place or None, "workplace_type": None}
+        )
+    return listings
+
+
 def fetch_board_listings(
     board_url: str,
     max_pages: int = 5,
@@ -46,20 +228,26 @@ def fetch_board_listings(
     """
     Fetch raw job listings (url, title, location, workplace_type, posted_days_ago) once
     per board. posted_days_ago is the posting's age in whole UTC days when the listing
-    shows one (Greenhouse updated_at, Lever createdAt, Workday postedOn) and None
+    shows one (Greenhouse updated_at, Lever createdAt, Ashby publishedAt, Workday postedOn) and None
     otherwise (generic HTML boards carry no date).
-    Workday only (both ignored for other ATSs), so Workday filters before we do:
-    facets: appliedFacets keyed by the URL parameter name, with a list of ids,
-        e.g. {"locations": ["aea8255cf45601177996966c5aa70000"]}. Keys are tenant-specific
-        (locations, locationCountry, Country, Location_Country, ...): copy them from the
-        query string a real career-site filter produces. board_url must not carry a
-        ?query, since posting links are built as board_url + externalPath.
+    Workday and Ashby only (all three are ignored for other ATSs), so the board filters
+    before we do:
+    facets: filters keyed by the URL parameter name, with a list of values.
+        Workday (appliedFacets), e.g. {"locations": ["aea8255cf45601177996966c5aa70000"]}.
+        Keys are tenant-specific (locations, locationCountry, Country, Location_Country, ...):
+        copy them from the query string a real career-site filter produces. board_url must
+        not carry a ?query, since posting links are built as board_url + externalPath.
+        Ashby, e.g. {"locationId": ["<id>"], "workplaceType": ["Hybrid"]}: locationId,
+        departmentId, employmentType and workplaceType, copied the same way. A posting must
+        pass every key and match any one of a key's values; a location is matched on its
+        primary or a secondary place, a department on its team or any team below it.
     search_text: Workday's own free-text search box.
     ignored_facets: Workday silently ignores a facet key the board does not have, and then
         returns every posting. When a list is passed, the facet keys that are not one of the
         board's own filters (read from the search response) are added to it, so the caller
         can tell the board was not filtered. Nothing is added when the response lists no
-        filters at all (cannot tell).
+        filters at all (cannot tell). Ashby adds the keys it has no filter for, and
+        locationId / departmentId when Ashby's page data could not be read.
     """
     parsed = urlparse(board_url)
     host = parsed.netloc.lower()
@@ -206,13 +394,20 @@ def fetch_board_listings(
                         )
                     return oracle_listings
 
-        # 5. SuccessFactors / SSR HTML or XML sitemap
+        # 5. Ashby
+        if host == ASHBY_HOST and parts:
+            return _ashby_listings(client, parts[0], facets, ignored_facets)
+
+        # 6. SuccessFactors / SSR HTML, XML sitemap or RSS job feed
         resp = client.request_with_backoff("GET", board_url)
         if resp.status_code != 200:
             raise RuntimeError(f"Board discovery failed ({resp.status_code}): {board_url}")
 
-        if board_url.endswith(".xml") or "<urlset" in resp.text[:500]:
+        if board_url.endswith(".xml") or "<urlset" in resp.text[:500] or "<rss" in resp.text[:500]:
             soup = BeautifulSoup(resp.text, "xml")
+            rss_items = soup.find_all("item")
+            if rss_items:
+                return _rss_listings(rss_items)
             seen_xml: set[str] = set()
             xml_listings: list[dict[str, str | None]] = []
             for loc in soup.find_all("loc"):
