@@ -42,6 +42,8 @@ def _facet_names(tree: object) -> set[str]:
 #   employmentType, workplaceType   fields of that API, e.g. "FullTime", "Hybrid"
 #   locationId, departmentId        known only to the data the hosted page itself loads (an
 #                                   undocumented endpoint), so they cost one more request
+SEARCH_PAGE_SIZE = 25  # results on one SuccessFactors search page
+
 ASHBY_HOST = "jobs.ashbyhq.com"
 ASHBY_API_URL = "https://api.ashbyhq.com/posting-api/job-board/{board}"
 ASHBY_PAGE_DATA_URL = "https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams"
@@ -217,6 +219,79 @@ def _rss_listings(items: Any) -> list[dict[str, str | None]]:
     return listings
 
 
+def _job_link_listings(page_url: str, anchors: Any) -> list[dict[str, str | None]]:
+    """Listings from the links on a search page that look like job postings."""
+    listings: list[dict[str, str | None]] = []
+    seen: set[str] = set()
+    for a in anchors:
+        href = urljoin(page_url, a["href"])
+        text = (a.get_text(" ", strip=True) or a.get("aria-label") or "").strip()
+        if not href.startswith("http") or not text or href in seen:
+            continue
+        if not JOB_LINK_RE.search(urlparse(href).path):
+            continue
+        seen.add(href)
+        # These pages show no location text, but the posting link usually carries one
+        listings.append(
+            {
+                "url": href,
+                "title": text,
+                "location": location_from_job_url(href),
+                "workplace_type": None,
+            }
+        )
+    return listings
+
+
+def _search_page_url(board_url: str, offset: int) -> str:
+    """The search URL for the results from this offset on, its other parameters untouched."""
+    parts = urlparse(board_url)
+    params = [p for p in parts.query.split("&") if p and not p.startswith("startrow=")]
+    return parts._replace(query="&".join([*params, f"startrow={offset}"])).geturl()
+
+
+def _later_search_pages(
+    client: Any, board_url: str, first_page: list[dict[str, str | None]], max_pages: int
+) -> list[dict[str, str | None]]:
+    """
+    Postings on the result pages after the first, up to max_pages pages in all. SuccessFactors
+    shows SEARCH_PAGE_SIZE results a page and takes the offset as startrow; its "next page"
+    links are not on every board, so a full page is what says there may be more. Stops at
+    a page that is not full or adds nothing. A later page that cannot be read is logged and
+    ends the paging, keeping what was already read.
+    """
+    found: list[dict[str, str | None]] = []
+    seen = {job["url"] for job in first_page}
+    last_page = first_page
+    given = re.search(r"[?&]startrow=(\d+)", board_url)
+    start = int(given.group(1)) if given else 0
+
+    for page_num in range(1, max_pages):
+        if len(last_page) < SEARCH_PAGE_SIZE:
+            break
+        url = _search_page_url(board_url, start + page_num * SEARCH_PAGE_SIZE)
+        try:
+            resp = client.request_with_backoff("GET", url)
+            if resp.status_code != 200:
+                raise RuntimeError(f"status {resp.status_code}")
+        except Exception as exc:
+            logger.warning(
+                "Could not read result page %d of %s (%s); keeping the postings already read",
+                page_num + 1,
+                board_url,
+                exc,
+            )
+            break
+        soup = BeautifulSoup(resp.text, "html.parser")
+        last_page = _job_link_listings(url, soup.find_all("a", href=True))
+        fresh = [job for job in last_page if job["url"] not in seen]
+        if not fresh:
+            break
+        seen.update(job["url"] for job in fresh)
+        found += fresh
+    return found
+
+
 def fetch_board_listings(
     board_url: str,
     max_pages: int = 5,
@@ -230,6 +305,8 @@ def fetch_board_listings(
     per board. posted_days_ago is the posting's age in whole UTC days when the listing
     shows one (Greenhouse updated_at, Lever createdAt, Ashby publishedAt, Workday postedOn) and None
     otherwise (generic HTML boards carry no date).
+    max_pages: result pages to read, on Workday (20 postings each) and on search pages
+    (a /search URL, SEARCH_PAGE_SIZE postings each). Other boards are one response.
     Workday and Ashby only (all three are ignored for other ATSs), so the board filters
     before we do:
     facets: filters keyed by the URL parameter name, with a list of values.
@@ -426,25 +503,9 @@ def fetch_board_listings(
         if len(anchors) < 3:
             raise RuntimeError(f"Board looks like an empty JS shell: {board_url}")
 
-        seen_html: set[str] = set()
-        html_listings: list[dict[str, str | None]] = []
-        for a in anchors:
-            href = urljoin(board_url, a["href"])
-            text = (a.get_text(" ", strip=True) or a.get("aria-label") or "").strip()
-            if not href.startswith("http") or not text or href in seen_html:
-                continue
-            if not JOB_LINK_RE.search(urlparse(href).path):
-                continue
-            seen_html.add(href)
-            # These pages show no location text, but the posting link usually carries one
-            html_listings.append(
-                {
-                    "url": href,
-                    "title": text,
-                    "location": location_from_job_url(href),
-                    "workplace_type": None,
-                }
-            )
+        html_listings = _job_link_listings(board_url, anchors)
+        if "/search" in urlparse(board_url).path:
+            html_listings += _later_search_pages(client, board_url, html_listings, max_pages)
 
         if not html_listings:
             logger.warning(

@@ -1,4 +1,5 @@
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -293,6 +294,110 @@ def test_sitemap_listings_are_not_filtered_by_link_pattern(monkeypatch):
 def test_html_board_error_status_still_raises(monkeypatch):
     with pytest.raises(RuntimeError, match="Board discovery failed"):
         _fetch_page(monkeypatch, "", status=503)
+
+
+# --- Search pages: SuccessFactors shows 25 results a page and takes the offset as startrow
+
+SEARCH_URL = "https://jobs.example.com/search/?q=&locationsearch=Toronto&sortColumn=referencedate"
+
+
+def _results_page(first_id, count):
+    links = "".join(f'<a href="/job/Toronto-Analyst-ON/{n}/">Analyst {n}</a>' for n in range(first_id, first_id + count))
+    return f'<html><body><a href="/">Home</a><a href="/content/a">A</a><a href="/content/b">B</a>{links}</body></html>'
+
+
+def _fetch_pages(monkeypatch, pages, url=SEARCH_URL, max_pages=3):
+    """fetch_board_listings where pages maps a startrow to (status, html); returns (listings, urls asked)."""
+    asked = []
+
+    class _SearchClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def request_with_backoff(self, method, request_url, **kwargs):
+            asked.append(request_url)
+            offset = re.search(r"startrow=(\d+)", request_url)
+            status, body = pages.get(int(offset.group(1)) if offset else 0, (200, _results_page(0, 0)))
+            return SimpleNamespace(status_code=status, text=body)
+
+    monkeypatch.setattr(normalize, "StealthClient", lambda proxy_url=None: _SearchClient())
+    return normalize.fetch_board_listings(url, max_pages=max_pages), asked
+
+
+def _ids(listings):
+    return [int(job["url"].rstrip("/").rsplit("/", 1)[-1]) for job in listings]
+
+
+def test_search_board_reads_later_pages_up_to_max_pages(monkeypatch):
+    pages = {0: (200, _results_page(100, 25)), 25: (200, _results_page(200, 25)),
+             50: (200, _results_page(300, 25)), 75: (200, _results_page(400, 25))}
+
+    listings, asked = _fetch_pages(monkeypatch, pages)
+
+    assert _ids(listings) == [*range(100, 125), *range(200, 225), *range(300, 325)]
+    # The configured parameters (sort, location) travel to every page
+    assert asked == [SEARCH_URL, f"{SEARCH_URL}&startrow=25", f"{SEARCH_URL}&startrow=50"]
+
+
+def test_search_board_with_a_short_first_page_is_one_request(monkeypatch):
+    listings, asked = _fetch_pages(monkeypatch, {0: (200, _results_page(100, 24))})
+
+    assert len(listings) == 24
+    assert asked == [SEARCH_URL]
+
+
+def test_search_board_stops_after_a_short_page(monkeypatch):
+    pages = {0: (200, _results_page(100, 25)), 25: (200, _results_page(200, 2))}
+
+    listings, asked = _fetch_pages(monkeypatch, pages)
+
+    assert len(listings) == 27
+    assert len(asked) == 2
+
+
+def test_search_board_that_ignores_startrow_is_not_read_twice(monkeypatch):
+    same = (200, _results_page(100, 25))
+
+    listings, asked = _fetch_pages(monkeypatch, {0: same, 25: same, 50: same})
+
+    assert _ids(listings) == list(range(100, 125))
+    assert len(asked) == 2
+
+
+def test_search_board_keeps_what_it_read_when_a_later_page_fails(monkeypatch, caplog):
+    pages = {0: (200, _results_page(100, 25)), 25: (503, "")}
+
+    with caplog.at_level(logging.WARNING):
+        listings, _ = _fetch_pages(monkeypatch, pages)
+
+    assert len(listings) == 25
+    assert "Could not read result page 2" in caplog.text
+
+
+def test_search_board_with_max_pages_one_reads_only_the_first(monkeypatch):
+    _, asked = _fetch_pages(monkeypatch, {0: (200, _results_page(100, 25))}, max_pages=1)
+
+    assert asked == [SEARCH_URL]
+
+
+def test_search_board_pages_on_from_a_startrow_in_the_url(monkeypatch):
+    url = f"{SEARCH_URL}&startrow=50"
+    pages = {50: (200, _results_page(300, 25)), 75: (200, _results_page(400, 25))}
+
+    _, asked = _fetch_pages(monkeypatch, pages, url=url, max_pages=2)
+
+    assert asked == [url, f"{SEARCH_URL}&startrow=75"]
+
+
+def test_page_that_is_not_a_search_is_never_paged(monkeypatch):
+    url = "https://jobs.example.com/careers"
+
+    _, asked = _fetch_pages(monkeypatch, {0: (200, _results_page(100, 30))}, url=url)
+
+    assert asked == [url]
 
 
 # An RSS job feed, as OPG serves at /sitemap.xml: the place is a g:location and also ends the title

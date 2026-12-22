@@ -126,6 +126,8 @@ The fetcher is chosen from the board URL's host, not from the group name in the 
 | Oracle Recruiting Cloud | `oraclecloud.com/.../sites/<n>` | `hcmRestApi` `recruitingCEJobRequisitions` | `recruitingCEJobRequisitionDetails` | no |
 | SuccessFactors and other server-rendered pages | any other URL | job-like links on the page, `<urlset>` sitemap entries, or the `<item>`s of an RSS job feed | JSON-LD, else the page's visible text | no |
 
+Search pages (a `/search` URL, as SuccessFactors sites use) show 25 results at a time. When the first page is full, Discover reads the next ones with `startrow=25`, `startrow=50` and so on, up to `max_pages`. Only the pages it reads are seen, so sort the board newest first by adding `sortColumn=referencedate&sortDirection=desc` to its URL: the default order of these sites is often not by date.
+
 Some career sites load their results with JavaScript but publish a feed. Point the board at the feed URL instead of the search page: a URL ending in `.xml`, or any response that starts as `<rss`, is read as a sitemap (`<loc>` entries) or as an RSS job feed (each `<item>`'s link, with the place from its `<location>` and the same place dropped from the end of the title).
 
 Pages that show no location text (SuccessFactors) get one from the posting link's slug, for example `.../job/Toronto-Business-Analyst-ON/123` gives `Toronto, ON`. Whether that place is wanted is still decided by your `location_keywords`.
@@ -312,7 +314,7 @@ Boards are grouped by board type for readability; the fetcher is picked from eac
 |---|---|---|
 | `name` | all | Required. Shown in the alert title. |
 | `url` | all | Required. The board's career-site URL. For Workday it must not carry a `?query`. |
-| `max_pages` | Workday | Pages of 20 postings to fetch, newest first (default 2, or `DEFAULT_MAX_PAGES`). Greenhouse, Lever and Ashby return the whole board. |
+| `max_pages` | Workday and search pages | Result pages to fetch (default 2, or `DEFAULT_MAX_PAGES`): 20 postings a page on Workday (newest first), 25 on a `/search` page. Greenhouse, Lever and Ashby return the whole board. |
 | `facets` | Workday, Ashby | Server-side filters, for example `{"locations": ["<id>"]}`. Workday key names differ per company (`locations`, `locationCountry`, `Location_Country`, ...). Apply a location filter on the career site and copy the parameter name and id from the URL it produces. Ashby takes the four names its own URLs use: `locationId`, `departmentId`, `employmentType` (`FullTime`, ...) and `workplaceType` (`Hybrid`, `Remote`, `OnSite`). A posting must pass every key and match any one value of each; a `locationId` matches a posting's primary or secondary place, and a `departmentId` its team or any team below it. A posting that states no work mode never matches a `workplaceType` filter. |
 | `search_text` | Workday | The site's free-text search. Use a separate entry for each term. |
 | `skip_location_keywords` | all | Force `location_keywords` off (`true`) or on (`false`) for this board. Useful when the board's own URL already filters by place, as in the Initech entry above. |
@@ -515,7 +517,7 @@ These environment variables are set in `template.yaml` or have defaults in the c
 | Variable | Where | Default | Meaning |
 |---|---|---|---|
 | `SQS_MAX_DELAY_SECONDS` | Discover | 300 deployed (90 if unset) | Upper bound of the random delay put on each scrape message. |
-| `DEFAULT_MAX_PAGES` | Discover | 2 | Workday pages per board when the board names none. |
+| `DEFAULT_MAX_PAGES` | Discover | 2 | Workday and search-page pages per board when the board names none. |
 | `SCRAPE_MAX_RECEIVE_COUNT` | Extract | 3 | Must match the queue's `maxReceiveCount`: on that attempt a failure marks the posting inactive. |
 | `DELETE_AFTER_DAYS` | Cleanup | 14 | Delete inactive rows first seen this long ago. |
 | `CLEANUP_MAX_DELETES` | Cleanup | 500 | Cap per run, to stay within the table's write capacity. |
