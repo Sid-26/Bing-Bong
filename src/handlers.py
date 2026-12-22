@@ -17,7 +17,7 @@ from db import DynamoJobStore
 from extract import extract_job
 from filters import find_keyword_hits, matches_location, matches_title
 from http_client import StealthClient
-from normalize import fetch_board_listings
+from normalize import fetch_board_listings, is_ashby_board
 from profiles import load_active_profiles, load_notify_settings, load_scoring_settings
 from scoring import (
     DEFAULT_MAX_PER_DAY,
@@ -66,7 +66,11 @@ def _fetch_listings(comp: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     facets and facets_dropped is True, so the caller falls back to location_keywords.
     A facet key the board does not have is ignored by Workday, which then returns every
     posting: that is logged, and facets_dropped is True unless another location facet
-    on the board still works.
+    on the board still works. Ashby reports the same way for a key it has no filter for
+    (and for locationId / departmentId when its page data is unavailable). An Ashby board
+    that matches nothing is not retried: its filters are exact, and a narrow combination
+    (say Hybrid in one city) can match nothing for a while, so dropping them all would let
+    through everything the keywords allow.
     """
 
     def fetch(
@@ -87,12 +91,15 @@ def _fetch_listings(comp: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     ignored: list[str] = []
     try:
         listings = fetch(facets, ignored)
-        if listings:
+        if listings or is_ashby_board(comp["url"]):
+            if not listings:
+                logger.info("No posting on %s matches its facets right now", comp["name"])
             if not ignored:
                 return listings, False
             logger.warning(
-                "Facet key(s) %s are not filters on %s, so Workday ignored them; "
-                "location keywords apply unless a working location facet remains",
+                "Facet key(s) %s did not apply on %s (not filters on the board, or the "
+                "board's filter data was unavailable); location keywords apply unless a "
+                "working location facet remains",
                 ignored,
                 comp["name"],
             )
@@ -118,6 +125,7 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
 
     Optional per-board settings in a boards file entry:
       facets: Workday appliedFacets, e.g. {"locations": ["<id>"]}. Keys are tenant-specific.
+        Ashby takes locationId, departmentId, employmentType and workplaceType.
       search_text: Workday's free-text search (use separate entries for separate terms)
       skip_location_keywords: overrides the location rule below
       max_pages: pages of 20 postings to fetch
@@ -126,7 +134,8 @@ def discover_handler(event: dict[str, Any], _context: Any) -> dict[str, Any]:
     facet the API has already filtered by place, so the profile's location_keywords are
     not applied to that board (Stage 1 or Stage 2). With no facets, or none for location,
     the keywords apply. If the facet request fails or returns nothing, the board is
-    fetched without facets and the keywords apply after all. An explicit
+    fetched without facets and the keywords apply after all (an Ashby board that matches
+    nothing stays empty instead, see _fetch_listings). An explicit
     skip_location_keywords true/false on the entry overrides the auto rule (a board
     that fell back to no facets always uses the keywords). A facet key the board does
     not have counts the same way: Workday ignores it and returns every posting, so the
