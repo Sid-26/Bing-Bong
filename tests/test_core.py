@@ -138,6 +138,36 @@ def test_extract_leaves_the_location_empty_when_the_link_is_not_a_posting_link(m
     assert job["location"] is None
 
 
+def _posting_page(meta=""):
+    """A server-rendered posting page with no JSON-LD, as SuccessFactors sends."""
+    return f"<html><head>{meta}</head><body><h1>Data Analyst</h1><main>Build dashboards.</main></body></html>"
+
+
+@pytest.mark.parametrize(
+    "content, expected",
+    [
+        ("Mon Dec 28 02:00:00 UTC 2026", "2026-12-28"),
+        ("Thu Dec 03 00:00:00 UTC 2026", "2026-12-03"),
+        ("2026-12-28", "2026-12-28"),
+        ("next week", None),
+        ("", None),
+    ],
+)
+def test_posting_page_date_is_read_from_the_date_posted_tag(content, expected):
+    page = _posting_page(f'<meta itemprop="datePosted" content="{content}">')
+
+    job = extract_module.parse_visible_text(page, "https://jobs.example.com/job/Toronto-Data-Analyst-ON/1/")
+
+    assert job["posted_date"] == expected
+
+
+def test_posting_page_without_a_date_tag_has_no_posted_date():
+    job = extract_module.parse_visible_text(_posting_page(), "https://jobs.example.com/job/Toronto-Data-Analyst-ON/1/")
+
+    assert job["posted_date"] is None
+    assert job["title"] == "Data Analyst"
+
+
 class _JsonApiClient:
     """Answers every request with one JSON payload, like a board's public job API."""
 
