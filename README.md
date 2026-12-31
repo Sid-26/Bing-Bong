@@ -130,6 +130,8 @@ Search pages (a `/search` URL, as SuccessFactors sites use) show 25 results at a
 
 Some career sites load their results with JavaScript but publish a feed. Point the board at the feed URL instead of the search page: a URL ending in `.xml`, or any response that starts as `<rss`, is read as a sitemap (`<loc>` entries) or as an RSS job feed (each `<item>`'s link, with the place from its `<location>` and the same place dropped from the end of the title).
 
+A posting page without JSON-LD can still state its date in `<meta itemprop="datePosted">`, as SuccessFactors pages do. That date is read at Stage 2, so `max_age_days` applies to those postings; a page without it has no date and is not dropped for age.
+
 Pages that show no location text (SuccessFactors) get one from the posting link's slug, for example `.../job/Toronto-Business-Analyst-ON/123` gives `Toronto, ON`. Whether that place is wanted is still decided by your `location_keywords`.
 
 All HTTP goes through a `curl_cffi` session that impersonates Chrome's TLS fingerprint, because plain `requests` or `urllib` calls are often rejected by career sites. It retries 429 and 503 responses with jittered exponential backoff, honours `Retry-After` (capped at 30 s), and can route through a proxy (`proxy_url` on a board, or the `PROXY_URL` environment variable).

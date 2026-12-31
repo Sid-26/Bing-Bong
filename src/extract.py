@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import re
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -81,8 +82,23 @@ def parse_json_ld(page_html: str, url: str, method: str) -> dict[str, Any] | Non
     return None
 
 
+def _page_posted_date(soup: BeautifulSoup) -> str | None:
+    """
+    The date a page without JSON-LD states in <meta itemprop="datePosted">, as YYYY-MM-DD.
+    SuccessFactors writes it as "Mon Dec 28 02:00:00 UTC 2026"; ISO dates are read too.
+    None when the tag is missing or unreadable, so the posting is not dropped for age.
+    """
+    tag = soup.find("meta", attrs={"itemprop": "datePosted"})
+    content = str(tag.get("content") or "").strip() if tag else ""
+    try:
+        return datetime.strptime(content, "%a %b %d %H:%M:%S UTC %Y").date().isoformat()
+    except ValueError:
+        return posted_iso_date(content)
+
+
 def parse_visible_text(page_html: str, url: str, method: str = "stealth_html") -> dict[str, Any]:
     soup = BeautifulSoup(page_html, "html.parser")
+    posted_date = _page_posted_date(soup)
     for junk in soup(["script", "style", "noscript", "nav", "header", "footer"]):
         junk.decompose()
 
@@ -104,7 +120,7 @@ def parse_visible_text(page_html: str, url: str, method: str = "stealth_html") -
         "location": None,
         "workplace_type": None,
         "employment_type": None,
-        "posted_date": None,
+        "posted_date": posted_date,
         "description": body_text,
     }
 
